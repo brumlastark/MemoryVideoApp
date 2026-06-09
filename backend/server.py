@@ -363,6 +363,14 @@ async def patch_memory(memory_id: str, patch: MemoryPatch):
         raise HTTPException(400, "no fields to update")
     # invalidate any cached mp4 since slides change
     if "clusters" in updates or "title" in updates:
+        existing = await db.memories.find_one({"id": memory_id}, {"_id": 0, "mp4_url": 1})
+        old_url = (existing or {}).get("mp4_url")
+        if old_url:
+            try:
+                fname = old_url.rsplit("/", 1)[-1]
+                (MEDIA_DIR / fname).unlink(missing_ok=True)
+            except Exception:
+                pass
         updates["mp4_url"] = None
     result = await db.memories.update_one({"id": memory_id}, {"$set": updates})
     if result.matched_count == 0:
