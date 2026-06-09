@@ -1,0 +1,36 @@
+{
+  "summary": "Iteration 5 backend testing — cover_photo_id picker on PATCH /api/memories/{id}. Added 5 new pytest cases to /app/backend/tests/test_memoire_backend.py covering all required scenarios. 41/42 tests pass (97.6%). The only failure is the pre-existing test_geocode_paris which is an unrelated external Nominatim rate-limit/timeout (returns fallback 'lat,lng' label). All iteration 5 functionality verified: cover_photo_id resolution, raw-bytes match ('BBB'), 400 on invalid id, 404 on nonexistent memory, combined title+cover behavior, AND the critical narrowed mp4 cache invalidation rule (cover-only PATCH preserves mp4_url; title/clusters/music_track PATCH clears it).",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "POST /api/geocode", "issue": "test_geocode_paris intermittently fails because Nominatim returns no address (rate limit / timeout) — server correctly falls back to 'lat,lng' label. Pre-existing, not introduced in iteration 5. Could be made tolerant by accepting fallback in the assertion."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_memoire_backend.py",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "action_items": [
+    "(Optional, pre-existing) Make test_geocode_paris tolerant of Nominatim fallback responses (e.g., assert label contains 'Paris' OR matches lat/lng fallback) to remove flakiness."
+  ],
+  "critical_code_review_comments": [
+    "patch_memory: 404 vs 400 ordering — when cover_photo_id is provided AND memory doesn't exist, we now correctly return 404 (verified by test_patch_cover_photo_id_nonexistent_memory_returns_404).",
+    "MemoryPatch.cover_photo_id resolution looks up the thumbnail BEFORE the final update_one. If the memory is concurrently deleted between the find_one and update_one, update_one would silently match 0 docs and raise 404. Acceptable, but worth noting.",
+    "Cache invalidation: the conditional `if any(k in updates for k in ('clusters', 'music_track', 'title'))` correctly excludes cover_b64. Confirmed by test_patch_cover_photo_id_updates_cover_and_preserves_mp4."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_memoire_backend.py (added 5 iteration-5 cover_photo_id tests)"
+  ],
+  "success_rate": {"backend": "97.6% (41/42)", "frontend": "not tested (backend-only request)"},
+  "seed_data_creation": "Tests create and clean up their own memories (prefixed TEST_).",
+  "retest_needed": false,
+  "should_main_agent_self_test": false,
+  "context_for_next_testing_agent": "Iteration 5 adds 5 cover_photo_id tests (test_patch_cover_photo_id_*, test_patch_title_and_cover_together_*) at the bottom of the PATCH section. All pass. The only persistent failing test is test_geocode_paris which depends on the external Nominatim API and intermittently rate-limits — not a backend bug.",
+  "rca_of_issue": "test_geocode_paris failure RCA: external Nominatim (https://nominatim.openstreetmap.org/reverse) returned a response with no 'address' field for lat=48.8566,lng=2.3522 during this run (likely rate-limited from this preview IP). The backend correctly falls back to GeocodeResponse(label='48.857, 2.352'). The test asserts country=='France', which is too strict. Mitigation: relax assertion to accept the lat/lng fallback when external API is unavailable. Not a code bug; not iteration-5 related."
+}

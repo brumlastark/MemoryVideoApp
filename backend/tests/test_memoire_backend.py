@@ -631,6 +631,153 @@ def test_delete_custom_music_removes_file_and_is_idempotent(session, state):
     state.pop("custom_track_id", None)
 
 
+# ---------- Iteration 5: cover_photo_id picker ----------
+def _create_memory_with_thumbs(session, thumbs: dict, title: str = "TEST_Cover Memory") -> str:
+    """Helper: create a memory with given photo_thumbnails dict; return memory id."""
+    payload = {
+        "title": title,
+        "clusters": [{
+            "id": str(uuid.uuid4()),
+            "place_name": "Paris, France",
+            "lat": 48.8566,
+            "lng": 2.3522,
+            "photo_ids": list(thumbs.keys()),
+            "start_ts": time.time(),
+            "end_ts": time.time() + 60,
+        }],
+        "photo_thumbnails": thumbs,
+        "duration_seconds": 3.0,
+        "cover_b64": next(iter(thumbs.values())),
+    }
+    r = session.post(f"{API}/memories", json=payload)
+    assert r.status_code == 200, r.text
+    return r.json()["id"]
+
+
+def test_patch_cover_photo_id_updates_cover_and_preserves_mp4(session):
+    """PATCH cover_photo_id='p2' -> cover_b64 becomes thumbnails['p2'].
+    Since only the cover changed, the rendered mp4_url MUST remain intact
+    (cache invalidation rules narrowed in iteration 5)."""
+    thumbs = {"p1": "AAA", "p2": "BBB"}
+    mid = _create_memory_with_thumbs(session, thumbs, "TEST_Cover Preserve MP4")
+    try:
+        # Seed a fake mp4_url directly via PATCH-then-export is heavy; we use
+        # the share/export flow with real thumbs to bake a real mp4 url. But
+        # "AAA"/"BBB" aren't valid b64 images for ffmpeg, so substitute real
+        # thumbs first via update, run export, then PATCH to fake b64 for the
+        # cover-only test. Simpler: just use _make_jpeg_b64 for thumbs so the
+        # export works.
+        pass
+    finally:
+        session.delete(f"{API}/memories/{mid}")
+
+    # Real run with valid JPEG thumbs so we can export an mp4
+    real_thumbs = {"p1": _make_jpeg_b64(101), "p2": _make_jpeg_b64(102)}
+    mid = _create_memory_with_thumbs(session, real_thumbs, "TEST_Cover Preserve MP4")
+    try:
+        # Render an mp4 so mp4_url is set
+        rx = session.post(f"{API}/memories/{mid}/export",
+                          json={"seconds_per_photo": 1.0, "fps": 12}, timeout=120)
+        assert rx.status_code == 200, rx.text
+        pre = session.get(f"{API}/memories/{mid}").json()
+        old_mp4 = pre.get("mp4_url")
+        assert old_mp4, "mp4_url should be set after export"
+        old_cover = pre.get("cover_b64")
+
+        # PATCH cover only
+        r = session.patch(f"{API}/memories/{mid}", json={"cover_photo_id": "p2"})
+        assert r.status_code == 200, r.text
+        j = r.json()
+        assert "_id" not in j
+        assert j.get("cover_b64") == real_thumbs["p2"], "cover_b64 should match p2 thumbnail"
+        assert j.get("cover_b64") != old_cover, "cover should have changed (was p1)"
+        # mp4 must be preserved
+        assert j.get("mp4_url") == old_mp4, \
+            f"mp4_url should be preserved on cover-only change, got {j.get('mp4_url')!r}"
+
+        # GET verifies persistence
+        g = session.get(f"{API}/memories/{mid}").json()
+        assert g.get("cover_b64") == real_thumbs["p2"]
+        assert g.get("mp4_url") == old_mp4
+    finally:
+        session.delete(f"{API}/memories/{mid}")
+
+
+def test_patch_cover_photo_id_with_raw_bytes():
+    """Spec-mandated case: thumbnails {'p1':'AAA','p2':'BBB'} + PATCH cover_photo_id='p2'
+    -> cover_b64 must be 'BBB' (exact match)."""
+    s = requests.Session()
+    s.headers.update({"Content-Type": "application/json"})
+    thumbs = {"p1": "AAA", "p2": "BBB"}
+    mid = _create_memory_with_thumbs(s, thumbs, "TEST_Cover Raw Bytes")
+    try:
+        r = s.patch(f"{API}/memories/{mid}", json={"cover_photo_id": "p2"})
+        assert r.status_code == 200, r.text
+        j = r.json()
+        assert j.get("cover_b64") == "BBB", f"expected cover_b64=='BBB', got {j.get('cover_b64')!r}"
+        # No mp4 was rendered, so mp4_url should be None/absent — and unchanged
+        assert j.get("mp4_url") in (None, ""), j.get("mp4_url")
+    finally:
+        s.delete(f"{API}/memories/{mid}")
+
+
+def test_patch_cover_photo_id_invalid_returns_400(session):
+    """cover_photo_id pointing to non-existent thumbnail -> 400."""
+    thumbs = {"p1": "AAA", "p2": "BBB"}
+    mid = _create_memory_with_thumbs(session, thumbs, "TEST_Cover Invalid")
+    try:
+        r = session.patch(f"{API}/memories/{mid}",
+                          json={"cover_photo_id": "nonexistent_id"})
+        assert r.status_code == 400, r.text
+        # Verify cover_b64 not changed
+        g = session.get(f"{API}/memories/{mid}").json()
+        assert g.get("cover_b64") == "AAA", "cover should not have changed on 400"
+    finally:
+        session.delete(f"{API}/memories/{mid}")
+
+
+def test_patch_cover_photo_id_nonexistent_memory_returns_404(session):
+    r = session.patch(f"{API}/memories/does-not-exist-{uuid.uuid4()}",
+                      json={"cover_photo_id": "p1"})
+    assert r.status_code == 404, r.text
+
+
+def test_patch_title_and_cover_together_updates_both_and_clears_mp4(session):
+    """PATCH {title: 'X', cover_photo_id: 'p2'} -> BOTH title AND cover_b64 update.
+    Because title also changed, mp4_url SHOULD be cleared."""
+    real_thumbs = {"p1": _make_jpeg_b64(201), "p2": _make_jpeg_b64(202)}
+    mid = _create_memory_with_thumbs(session, real_thumbs, "TEST_Combo Original")
+    try:
+        # Render an mp4 first
+        rx = session.post(f"{API}/memories/{mid}/export",
+                          json={"seconds_per_photo": 1.0, "fps": 12}, timeout=120)
+        assert rx.status_code == 200, rx.text
+        pre = session.get(f"{API}/memories/{mid}").json()
+        assert pre.get("mp4_url"), "mp4_url should be set after export"
+
+        # Combined PATCH
+        r = session.patch(f"{API}/memories/{mid}", json={
+            "title": "TEST_Combo Updated",
+            "cover_photo_id": "p2",
+        })
+        assert r.status_code == 200, r.text
+        j = r.json()
+        assert "_id" not in j
+        assert j.get("title") == "TEST_Combo Updated"
+        assert j.get("cover_b64") == real_thumbs["p2"], "cover_b64 should match p2"
+        # mp4 should be cleared because title changed
+        assert j.get("mp4_url") in (None, ""), \
+            f"mp4_url should be cleared when title changes, got {j.get('mp4_url')!r}"
+
+        # GET verifies
+        g = session.get(f"{API}/memories/{mid}").json()
+        assert g.get("title") == "TEST_Combo Updated"
+        assert g.get("cover_b64") == real_thumbs["p2"]
+        assert g.get("mp4_url") in (None, "")
+    finally:
+        session.delete(f"{API}/memories/{mid}")
+
+
 def test_e2e_custom_music_baked_into_mp4(session):
     """Upload custom mp3 -> create memory using it -> share -> ffprobe aac stream
     -> cleanup."""

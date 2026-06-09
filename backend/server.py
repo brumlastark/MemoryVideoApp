@@ -520,6 +520,7 @@ class MemoryPatch(BaseModel):
     title: Optional[str] = None
     clusters: Optional[List[MemoryCluster]] = None
     music_track: Optional[str] = None
+    cover_photo_id: Optional[str] = None  # set cover from an existing thumbnail
 
 
 @api_router.patch("/memories/{memory_id}")
@@ -531,18 +532,31 @@ async def patch_memory(memory_id: str, patch: MemoryPatch):
         updates["clusters"] = [c.model_dump() for c in patch.clusters]
     if patch.music_track is not None:
         updates["music_track"] = patch.music_track.strip() or None
+    if patch.cover_photo_id is not None:
+        # pull the thumbnail for the requested photo id and use as cover
+        existing_doc = await db.memories.find_one(
+            {"id": memory_id}, {"_id": 0, "photo_thumbnails": 1}
+        )
+        if not existing_doc:
+            raise HTTPException(404, "not found")
+        thumbs = existing_doc.get("photo_thumbnails") or {}
+        new_cover = thumbs.get(patch.cover_photo_id)
+        if not new_cover:
+            raise HTTPException(400, "cover_photo_id not in this memory")
+        updates["cover_b64"] = new_cover
     if not updates:
         raise HTTPException(400, "no fields to update")
-    # invalidate any cached mp4 since slides/audio change
-    existing = await db.memories.find_one({"id": memory_id}, {"_id": 0, "mp4_url": 1})
-    old_url = (existing or {}).get("mp4_url")
-    if old_url:
-        try:
-            fname = old_url.rsplit("/", 1)[-1]
-            (MEDIA_DIR / fname).unlink(missing_ok=True)
-        except Exception:
-            pass
-    updates["mp4_url"] = None
+    # invalidate any cached mp4 only when slides / audio / title actually change
+    if any(k in updates for k in ("clusters", "music_track", "title")):
+        existing = await db.memories.find_one({"id": memory_id}, {"_id": 0, "mp4_url": 1})
+        old_url = (existing or {}).get("mp4_url")
+        if old_url:
+            try:
+                fname = old_url.rsplit("/", 1)[-1]
+                (MEDIA_DIR / fname).unlink(missing_ok=True)
+            except Exception:
+                pass
+        updates["mp4_url"] = None
     result = await db.memories.update_one({"id": memory_id}, {"$set": updates})
     if result.matched_count == 0:
         raise HTTPException(404, "not found")

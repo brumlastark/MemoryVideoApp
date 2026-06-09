@@ -213,17 +213,23 @@ export default function PlayerScreen() {
     }
   };
 
-  const saveEdits = async (newTitle: string, newPlaceNames: Record<string, string>) => {
+  const saveEdits = async (
+    newTitle: string,
+    newPlaceNames: Record<string, string>,
+    newCoverId?: string | null
+  ) => {
     if (!memory) return;
     const newClusters = memory.clusters.map((c) => ({
       ...c,
       place_name: newPlaceNames[c.id] ?? c.place_name,
     }));
     try {
+      const body: any = { title: newTitle, clusters: newClusters };
+      if (newCoverId) body.cover_photo_id = newCoverId;
       const r = await fetch(`${API}/memories/${memory.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title: newTitle, clusters: newClusters }),
+        body: JSON.stringify(body),
       });
       const updated = await r.json();
       // preserve photo_thumbnails on client
@@ -370,12 +376,21 @@ function EditSheet({
   visible: boolean;
   memory: Memory;
   onClose: () => void;
-  onSave: (title: string, placeNames: Record<string, string>) => Promise<void>;
+  onSave: (title: string, placeNames: Record<string, string>, coverId?: string | null) => Promise<void>;
 }) {
   const insets = useSafeAreaInsets();
   const [title, setTitle] = useState(memory.title);
   const [names, setNames] = useState<Record<string, string>>({});
+  const [coverId, setCoverId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  // All best-shot photo ids across clusters (these are the photos available
+  // in photo_thumbnails). Order matches the playback order.
+  const allPhotoIds = React.useMemo(() => {
+    const ids: string[] = [];
+    memory.clusters.forEach((c) => c.photo_ids.forEach((p) => ids.push(p)));
+    return ids.filter((id) => memory.photo_thumbnails?.[id]);
+  }, [memory]);
 
   useEffect(() => {
     if (visible) {
@@ -383,13 +398,14 @@ function EditSheet({
       const m: Record<string, string> = {};
       memory.clusters.forEach((c) => (m[c.id] = c.place_name));
       setNames(m);
+      setCoverId(null); // null = unchanged
     }
   }, [visible, memory]);
 
   const submit = async () => {
     setSaving(true);
     try {
-      await onSave(title.trim() || "Untitled Memory", names);
+      await onSave(title.trim() || "Untitled Memory", names, coverId);
     } finally {
       setSaving(false);
     }
@@ -431,6 +447,37 @@ function EditSheet({
               placeholder="Untitled Memory"
               placeholderTextColor={colors.onSurfaceTertiary}
             />
+
+            {allPhotoIds.length > 0 && (
+              <>
+                <Text style={[editStyles.label, { marginTop: spacing.lg }]}>COVER PHOTO</Text>
+                <ScrollView
+                  horizontal
+                  showsHorizontalScrollIndicator={false}
+                  contentContainerStyle={editStyles.coverRow}
+                >
+                  {allPhotoIds.map((pid) => {
+                    const isSelected = coverId === pid;
+                    const uri = `data:image/jpeg;base64,${memory.photo_thumbnails[pid]}`;
+                    return (
+                      <Pressable
+                        key={pid}
+                        onPress={() => setCoverId(isSelected ? null : pid)}
+                        testID={`edit-cover-${pid}`}
+                        style={[editStyles.coverTile, isSelected && editStyles.coverTileSelected]}
+                      >
+                        <Image source={{ uri }} style={StyleSheet.absoluteFill} contentFit="cover" />
+                        {isSelected && (
+                          <View style={editStyles.coverCheck}>
+                            <Ionicons name="checkmark" size={14} color={colors.onBrand} />
+                          </View>
+                        )}
+                      </Pressable>
+                    );
+                  })}
+                </ScrollView>
+              </>
+            )}
 
             <Text style={[editStyles.label, { marginTop: spacing.lg }]}>LOCATIONS</Text>
             {memory.clusters.map((c, i) => (
@@ -727,4 +774,17 @@ const editStyles = StyleSheet.create({
     borderColor: colors.brandSecondary,
   },
   saveText: { color: colors.onBrand, fontWeight: "700", letterSpacing: 0.5, fontSize: 15 },
+  coverRow: { gap: spacing.sm, paddingVertical: spacing.xs },
+  coverTile: {
+    width: 76, height: 76, borderRadius: radius.md, overflow: "hidden",
+    backgroundColor: colors.surfaceTertiary, borderWidth: 2, borderColor: "transparent",
+    flexShrink: 0,
+  },
+  coverTileSelected: { borderColor: colors.brand },
+  coverCheck: {
+    position: "absolute", top: 4, right: 4,
+    width: 22, height: 22, borderRadius: 11,
+    backgroundColor: colors.brand,
+    alignItems: "center", justifyContent: "center",
+  },
 });
