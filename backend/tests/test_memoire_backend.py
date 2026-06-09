@@ -200,6 +200,146 @@ def test_export_mp4_and_fetch(session, state):
     state["mp4_filename"] = j["filename"]
 
 
+# ---------- PATCH /api/memories/{id} ----------
+def test_patch_memory_title_and_place_name_clears_mp4(session, state):
+    """PATCH with title + clusters should update both, clear mp4_url, exclude _id."""
+    mem_id = state["memory_id"]
+    # First verify mp4_url is currently set (from previous export test)
+    pre = session.get(f"{API}/memories/{mem_id}").json()
+    assert pre.get("mp4_url"), "mp4_url should be set after export"
+    old_cluster = pre["clusters"][0]
+    new_clusters = [{
+        "id": old_cluster["id"],
+        "place_name": "Lyon, France",
+        "lat": old_cluster.get("lat"),
+        "lng": old_cluster.get("lng"),
+        "photo_ids": old_cluster["photo_ids"],
+        "start_ts": old_cluster.get("start_ts"),
+        "end_ts": old_cluster.get("end_ts"),
+    }]
+    r = session.patch(f"{API}/memories/{mem_id}", json={
+        "title": "TEST_Lyon Trip",
+        "clusters": new_clusters,
+    })
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert "_id" not in j, "MongoDB _id leaked in PATCH response"
+    assert j["title"] == "TEST_Lyon Trip"
+    assert j["clusters"][0]["place_name"] == "Lyon, France"
+    assert j.get("mp4_url") in (None, ""), f"mp4_url should be cleared, got {j.get('mp4_url')}"
+    # GET to verify persistence
+    g = session.get(f"{API}/memories/{mem_id}").json()
+    assert g["title"] == "TEST_Lyon Trip"
+    assert g["clusters"][0]["place_name"] == "Lyon, France"
+    assert g.get("mp4_url") in (None, "")
+
+
+def test_patch_memory_partial_title_only(session, state):
+    """PATCH with only title should update title (partial update)."""
+    mem_id = state["memory_id"]
+    pre = session.get(f"{API}/memories/{mem_id}").json()
+    old_place = pre["clusters"][0]["place_name"]
+    r = session.patch(f"{API}/memories/{mem_id}", json={"title": "TEST_Only Title Update"})
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert j["title"] == "TEST_Only Title Update"
+    # cluster place_name should be preserved (Lyon from previous test)
+    assert j["clusters"][0]["place_name"] == old_place
+    assert "_id" not in j
+
+
+def test_patch_memory_empty_body_returns_400(session, state):
+    r = session.patch(f"{API}/memories/{state['memory_id']}", json={})
+    assert r.status_code == 400, r.text
+
+
+def test_patch_memory_nonexistent_returns_404(session):
+    r = session.patch(f"{API}/memories/does-not-exist-{uuid.uuid4()}",
+                      json={"title": "ghost"})
+    assert r.status_code == 404, r.text
+
+
+def test_patch_memory_empty_title_falls_back(session, state):
+    """Empty title string ('') should fall back to 'Untitled Memory'."""
+    mem_id = state["memory_id"]
+    r = session.patch(f"{API}/memories/{mem_id}", json={"title": ""})
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert j["title"] == "Untitled Memory", f"expected fallback, got {j['title']!r}"
+    # Whitespace-only should also fall back
+    r2 = session.patch(f"{API}/memories/{mem_id}", json={"title": "   "})
+    assert r2.status_code == 200, r2.text
+    assert r2.json()["title"] == "Untitled Memory"
+    # restore a real title for downstream tests
+    session.patch(f"{API}/memories/{mem_id}", json={"title": "TEST_Paris Trip"})
+
+
+def test_patch_end_to_end_unknown_to_paris_then_export(session):
+    """End-to-end: create with 'Unknown Location' -> PATCH to 'Paris, France'
+    -> verify GET -> export still works -> delete."""
+    items = [
+        {"id": "e1", "base64": _make_jpeg_b64(11), "width": 160, "height": 120},
+        {"id": "e2", "base64": _make_jpeg_b64(12), "width": 160, "height": 120},
+    ]
+    thumbs = {it["id"]: it["base64"] for it in items}
+    cluster_id = str(uuid.uuid4())
+    create_payload = {
+        "title": "TEST_E2E Original",
+        "clusters": [{
+            "id": cluster_id,
+            "place_name": "Unknown Location",
+            "lat": 48.8566,
+            "lng": 2.3522,
+            "photo_ids": [it["id"] for it in items],
+            "start_ts": time.time(),
+            "end_ts": time.time() + 300,
+        }],
+        "photo_thumbnails": thumbs,
+        "duration_seconds": 6.0,
+    }
+    rc = session.post(f"{API}/memories", json=create_payload)
+    assert rc.status_code == 200, rc.text
+    mid = rc.json()["id"]
+
+    try:
+        # PATCH rename
+        rp = session.patch(f"{API}/memories/{mid}", json={
+            "title": "TEST_E2E Paris Trip",
+            "clusters": [{
+                "id": cluster_id,
+                "place_name": "Paris, France",
+                "lat": 48.8566,
+                "lng": 2.3522,
+                "photo_ids": [it["id"] for it in items],
+                "start_ts": create_payload["clusters"][0]["start_ts"],
+                "end_ts": create_payload["clusters"][0]["end_ts"],
+            }],
+        })
+        assert rp.status_code == 200, rp.text
+        pj = rp.json()
+        assert pj["title"] == "TEST_E2E Paris Trip"
+        assert pj["clusters"][0]["place_name"] == "Paris, France"
+        assert "_id" not in pj
+
+        # GET verify
+        rg = session.get(f"{API}/memories/{mid}")
+        gj = rg.json()
+        assert gj["title"] == "TEST_E2E Paris Trip"
+        assert gj["clusters"][0]["place_name"] == "Paris, France"
+
+        # Export still works post-edit
+        rx = session.post(f"{API}/memories/{mid}/export",
+                          json={"seconds_per_photo": 1.0, "fps": 12},
+                          timeout=120)
+        assert rx.status_code == 200, rx.text
+        xj = rx.json()
+        assert xj["filename"].endswith(".mp4")
+        rf = session.get(f"{API}/files/{xj['filename']}", timeout=60)
+        assert rf.status_code == 200 and len(rf.content) > 1000
+    finally:
+        session.delete(f"{API}/memories/{mid}")
+
+
 # ---------- Delete ----------
 def test_delete_memory(session, state):
     r = session.delete(f"{API}/memories/{state['memory_id']}")

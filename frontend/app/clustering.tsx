@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   View,
   Text,
@@ -7,6 +7,9 @@ import {
   ScrollView,
   FlatList,
   ActivityIndicator,
+  TextInput,
+  KeyboardAvoidingView,
+  Platform,
 } from "react-native";
 import { Image } from "expo-image";
 import { LinearGradient } from "expo-linear-gradient";
@@ -27,7 +30,28 @@ export default function ClusteringScreen() {
   const [clusters, setClusters] = useState<ClusterPreview[]>([]);
   const [saving, setSaving] = useState(false);
   const [progress, setProgress] = useState("");
+  const [title, setTitle] = useState("");
+  const [editingTitle, setEditingTitle] = useState(false);
   const items = memoryDraft.get().items;
+
+  const computedTitle = useMemo(() => {
+    const t = clusters
+      .map((c) => (c.placeName || "").split(",")[0].trim())
+      .filter(Boolean)
+      .slice(0, 2)
+      .join(" & ");
+    return t || "Untitled Memory";
+  }, [clusters]);
+
+  useEffect(() => {
+    if (!editingTitle && !title) setTitle(computedTitle);
+  }, [computedTitle, editingTitle, title]);
+
+  const updateClusterName = (id: string, name: string) => {
+    setClusters((prev) =>
+      prev.map((c) => (c.id === id ? { ...c, placeName: name } : c))
+    );
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -136,15 +160,10 @@ export default function ClusteringScreen() {
           ? items.find((i) => i.id === clusters[0].bestIds[0])?.base64
           : undefined;
 
-      const title =
-        clusters
-          .map((c) => c.placeName.split(",")[0])
-          .filter(Boolean)
-          .slice(0, 2)
-          .join(" & ") || "Untitled Memory";
+      const finalTitle = (title || computedTitle).trim() || "Untitled Memory";
 
       const body = {
-        title,
+        title: finalTitle,
         cover_b64: cover,
         clusters: clusters.map((c) => ({
           id: c.id,
@@ -200,13 +219,39 @@ export default function ClusteringScreen() {
           <Text style={styles.loadingSub}>{error}</Text>
         </View>
       ) : (
-        <ScrollView
+        <KeyboardAvoidingView
+          style={{ flex: 1 }}
+          behavior={Platform.OS === "ios" ? "padding" : undefined}
+          keyboardVerticalOffset={Platform.OS === "ios" ? 0 : 0}
+        >
+          <ScrollView
           contentContainerStyle={{
             padding: spacing.lg,
             paddingBottom: 140 + insets.bottom,
             gap: spacing.lg,
           }}
+          keyboardShouldPersistTaps="handled"
         >
+          {/* Memory title editor */}
+          <View style={styles.titleBlock}>
+            <Text style={styles.titleEyebrow}>MEMORY TITLE</Text>
+            <View style={styles.titleRow}>
+              <TextInput
+                testID="memory-title-input"
+                value={title}
+                onChangeText={(t) => {
+                  setTitle(t);
+                  setEditingTitle(true);
+                }}
+                placeholder="Untitled Memory"
+                placeholderTextColor={colors.onSurfaceTertiary}
+                style={styles.titleInput}
+                returnKeyType="done"
+              />
+              <Ionicons name="create-outline" size={18} color={colors.brand} />
+            </View>
+          </View>
+
           <Text style={styles.summary}>
             Found{" "}
             <Text style={{ color: colors.brand }}>
@@ -216,9 +261,15 @@ export default function ClusteringScreen() {
           </Text>
 
           {clusters.map((c, idx) => (
-            <ClusterCard key={c.id} cluster={c} index={idx} />
+            <ClusterCard
+              key={c.id}
+              cluster={c}
+              index={idx}
+              onRename={(name) => updateClusterName(c.id, name)}
+            />
           ))}
         </ScrollView>
+        </KeyboardAvoidingView>
       )}
 
       {!loading && !error && clusters.length > 0 && (
@@ -249,11 +300,22 @@ export default function ClusteringScreen() {
   );
 }
 
-function ClusterCard({ cluster, index }: { cluster: ClusterPreview; index: number }) {
+function ClusterCard({
+  cluster,
+  index,
+  onRename,
+}: {
+  cluster: ClusterPreview;
+  index: number;
+  onRename: (name: string) => void;
+}) {
   const items = memoryDraft.get().items;
   const best = cluster.bestIds
     .map((id) => items.find((i) => i.id === id))
     .filter(Boolean) as MediaItem[];
+
+  const [editing, setEditing] = useState(false);
+  const [draftName, setDraftName] = useState(cluster.placeName);
 
   const dateStr = cluster.startTs
     ? new Date(cluster.startTs * 1000).toLocaleDateString(undefined, {
@@ -261,6 +323,18 @@ function ClusterCard({ cluster, index }: { cluster: ClusterPreview; index: numbe
         day: "numeric",
       })
     : "";
+
+  const unresolved =
+    !cluster.lat ||
+    !cluster.lng ||
+    /^\d+\.\d+,\s*-?\d+\.\d+$/.test(cluster.placeName) ||
+    cluster.placeName.toLowerCase().startsWith("unknown");
+
+  const commit = () => {
+    const name = draftName.trim();
+    if (name) onRename(name);
+    setEditing(false);
+  };
 
   return (
     <View style={cardStyles.card}>
@@ -272,7 +346,49 @@ function ClusterCard({ cluster, index }: { cluster: ClusterPreview; index: numbe
         />
         <View style={cardStyles.mapText}>
           <Text style={cardStyles.placeEyebrow}>LOCATION {index + 1}</Text>
-          <Text style={cardStyles.placeName}>{cluster.placeName}</Text>
+          {editing ? (
+            <View style={cardStyles.editRow}>
+              <TextInput
+                testID={`cluster-name-input-${cluster.id}`}
+                value={draftName}
+                onChangeText={setDraftName}
+                autoFocus
+                onSubmitEditing={commit}
+                onBlur={commit}
+                placeholder="Add location name"
+                placeholderTextColor={colors.onSurfaceTertiary}
+                style={cardStyles.placeInput}
+                returnKeyType="done"
+              />
+              <Pressable
+                onPress={commit}
+                style={cardStyles.saveBtn}
+                testID={`cluster-name-save-${cluster.id}`}
+              >
+                <Ionicons name="checkmark" size={16} color={colors.onBrand} />
+              </Pressable>
+            </View>
+          ) : (
+            <Pressable
+              onPress={() => {
+                setDraftName(unresolved ? "" : cluster.placeName);
+                setEditing(true);
+              }}
+              style={cardStyles.editRow}
+              testID={`cluster-name-edit-${cluster.id}`}
+            >
+              <Text
+                style={[
+                  cardStyles.placeName,
+                  unresolved && { color: colors.onSurfaceTertiary, fontStyle: "italic" },
+                ]}
+                numberOfLines={1}
+              >
+                {unresolved ? "Tap to name this place" : cluster.placeName}
+              </Text>
+              <Ionicons name="create-outline" size={16} color={colors.brand} />
+            </Pressable>
+          )}
           <View style={cardStyles.metaRow}>
             <Ionicons name="images" size={12} color={colors.onSurfaceTertiary} />
             <Text style={cardStyles.metaText}>
@@ -326,6 +442,23 @@ const styles = StyleSheet.create({
   loadingTitle: { color: colors.onSurface, fontSize: 22, fontFamily: fonts.display, marginTop: spacing.lg },
   loadingSub: { color: colors.onSurfaceTertiary, fontSize: 13 },
   summary: { color: colors.onSurfaceSecondary, fontSize: 14, marginBottom: spacing.sm },
+  titleBlock: {
+    backgroundColor: colors.surfaceSecondary,
+    borderRadius: radius.lg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    padding: spacing.lg,
+    gap: spacing.sm,
+  },
+  titleEyebrow: { color: colors.brand, fontSize: 10, letterSpacing: 3 },
+  titleRow: { flexDirection: "row", alignItems: "center", gap: spacing.sm },
+  titleInput: {
+    flex: 1,
+    color: colors.onSurface,
+    fontSize: 24,
+    fontFamily: fonts.display,
+    paddingVertical: 4,
+  },
   footerWrap: {
     position: "absolute", left: 0, right: 0, bottom: 0,
     paddingTop: spacing.md, paddingHorizontal: spacing.lg,
@@ -350,7 +483,22 @@ const cardStyles = StyleSheet.create({
   mapWrap: { height: 150, justifyContent: "flex-end" },
   mapText: { padding: spacing.lg },
   placeEyebrow: { color: colors.brand, fontSize: 10, letterSpacing: 3 },
-  placeName: { color: colors.onSurface, fontSize: 22, fontFamily: fonts.display, marginTop: 4 },
+  placeName: { color: colors.onSurface, fontSize: 22, fontFamily: fonts.display, marginTop: 4, flex: 1 },
+  editRow: { flexDirection: "row", alignItems: "center", gap: spacing.sm, marginTop: 4 },
+  placeInput: {
+    flex: 1,
+    color: colors.onSurface,
+    fontSize: 22,
+    fontFamily: fonts.display,
+    paddingVertical: 4,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.brand,
+  },
+  saveBtn: {
+    width: 32, height: 32, borderRadius: 16,
+    backgroundColor: colors.brand,
+    alignItems: "center", justifyContent: "center",
+  },
   metaRow: { flexDirection: "row", alignItems: "center", gap: 6, marginTop: 6 },
   metaText: { color: colors.onSurfaceTertiary, fontSize: 11 },
   metaDate: { color: colors.onSurfaceTertiary, fontSize: 11, marginLeft: "auto" },

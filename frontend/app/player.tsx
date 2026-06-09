@@ -6,6 +6,11 @@ import {
   Pressable,
   ActivityIndicator,
   Dimensions,
+  Modal,
+  TextInput,
+  ScrollView,
+  KeyboardAvoidingView,
+  Platform,
 } from "react-native";
 import { Image } from "expo-image";
 import Animated, {
@@ -58,6 +63,7 @@ export default function PlayerScreen() {
   const [controlsVisible, setControlsVisible] = useState(true);
   const [exporting, setExporting] = useState(false);
   const [exportUrl, setExportUrl] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -161,6 +167,30 @@ export default function PlayerScreen() {
     }
   };
 
+  const saveEdits = async (newTitle: string, newPlaceNames: Record<string, string>) => {
+    if (!memory) return;
+    const newClusters = memory.clusters.map((c) => ({
+      ...c,
+      place_name: newPlaceNames[c.id] ?? c.place_name,
+    }));
+    try {
+      const r = await fetch(`${API}/memories/${memory.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: newTitle, clusters: newClusters }),
+      });
+      const updated = await r.json();
+      // preserve photo_thumbnails on client
+      setMemory({ ...memory, ...updated, photo_thumbnails: memory.photo_thumbnails });
+      setExportUrl(null);
+      setEditing(false);
+      setIdx(0);
+      setPlaying(true);
+    } catch (e) {
+      console.warn("patch", e);
+    }
+  };
+
   if (error)
     return (
       <View style={styles.centered}>
@@ -219,6 +249,16 @@ export default function PlayerScreen() {
               <Pressable onPress={restart} style={styles.ctrlBtn} testID="player-restart-btn">
                 <Ionicons name="play-skip-back" size={20} color={colors.onSurface} />
               </Pressable>
+              <Pressable
+                onPress={() => {
+                  setPlaying(false);
+                  setEditing(true);
+                }}
+                style={styles.ctrlBtn}
+                testID="player-edit-btn"
+              >
+                <Ionicons name="create-outline" size={20} color={colors.onSurface} />
+              </Pressable>
               <Pressable onPress={togglePlay} style={styles.playBtn} testID="player-playpause-btn">
                 <Ionicons
                   name={playing ? "pause" : "play"}
@@ -250,7 +290,121 @@ export default function PlayerScreen() {
           </View>
         </>
       )}
+
+      <EditSheet
+        visible={editing}
+        memory={memory}
+        onClose={() => setEditing(false)}
+        onSave={saveEdits}
+      />
     </Pressable>
+  );
+}
+
+function EditSheet({
+  visible,
+  memory,
+  onClose,
+  onSave,
+}: {
+  visible: boolean;
+  memory: Memory;
+  onClose: () => void;
+  onSave: (title: string, placeNames: Record<string, string>) => Promise<void>;
+}) {
+  const insets = useSafeAreaInsets();
+  const [title, setTitle] = useState(memory.title);
+  const [names, setNames] = useState<Record<string, string>>({});
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (visible) {
+      setTitle(memory.title);
+      const m: Record<string, string> = {};
+      memory.clusters.forEach((c) => (m[c.id] = c.place_name));
+      setNames(m);
+    }
+  }, [visible, memory]);
+
+  const submit = async () => {
+    setSaving(true);
+    try {
+      await onSave(title.trim() || "Untitled Memory", names);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <Modal
+      visible={visible}
+      animationType="slide"
+      transparent
+      onRequestClose={onClose}
+      testID="edit-sheet"
+    >
+      <Pressable style={editStyles.backdrop} onPress={onClose} />
+      <KeyboardAvoidingView
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
+        style={editStyles.sheetWrap}
+      >
+        <View style={[editStyles.sheet, { paddingBottom: insets.bottom + spacing.lg }]}>
+          <View style={editStyles.grabber} />
+          <View style={editStyles.headerRow}>
+            <Text style={editStyles.heading}>Edit Memory</Text>
+            <Pressable onPress={onClose} testID="edit-close-btn">
+              <Ionicons name="close" size={22} color={colors.onSurfaceTertiary} />
+            </Pressable>
+          </View>
+
+          <ScrollView
+            keyboardShouldPersistTaps="handled"
+            contentContainerStyle={{ paddingBottom: spacing.lg }}
+            showsVerticalScrollIndicator={false}
+          >
+            <Text style={editStyles.label}>TITLE</Text>
+            <TextInput
+              testID="edit-title-input"
+              value={title}
+              onChangeText={setTitle}
+              style={editStyles.titleInput}
+              placeholder="Untitled Memory"
+              placeholderTextColor={colors.onSurfaceTertiary}
+            />
+
+            <Text style={[editStyles.label, { marginTop: spacing.lg }]}>LOCATIONS</Text>
+            {memory.clusters.map((c, i) => (
+              <View key={c.id} style={editStyles.placeRow}>
+                <View style={editStyles.placeIdx}>
+                  <Text style={editStyles.placeIdxText}>{i + 1}</Text>
+                </View>
+                <TextInput
+                  testID={`edit-place-input-${c.id}`}
+                  value={names[c.id] ?? ""}
+                  onChangeText={(t) => setNames((p) => ({ ...p, [c.id]: t }))}
+                  placeholder="Place name"
+                  placeholderTextColor={colors.onSurfaceTertiary}
+                  style={editStyles.placeInput}
+                />
+              </View>
+            ))}
+          </ScrollView>
+
+          <Pressable
+            onPress={submit}
+            disabled={saving}
+            style={[editStyles.saveBtn, saving && { opacity: 0.6 }]}
+            testID="edit-save-btn"
+          >
+            {saving ? (
+              <ActivityIndicator color={colors.onBrand} />
+            ) : (
+              <Text style={editStyles.saveText}>Save Changes</Text>
+            )}
+          </Pressable>
+        </View>
+      </KeyboardAvoidingView>
+    </Modal>
   );
 }
 
@@ -429,4 +583,88 @@ const styles = StyleSheet.create({
     borderWidth: 1, borderColor: "rgba(212,175,55,0.3)",
   },
   photoLabelText: { color: colors.onSurface, fontSize: 12, letterSpacing: 2 },
+});
+
+const editStyles = StyleSheet.create({
+  backdrop: { flex: 1, backgroundColor: "rgba(0,0,0,0.65)" },
+  sheetWrap: { justifyContent: "flex-end" },
+  sheet: {
+    backgroundColor: colors.surfaceSecondary,
+    borderTopLeftRadius: radius.lg,
+    borderTopRightRadius: radius.lg,
+    paddingHorizontal: spacing.lg,
+    paddingTop: spacing.sm,
+    maxHeight: SH * 0.85,
+    borderTopWidth: 1,
+    borderColor: colors.border,
+  },
+  grabber: {
+    alignSelf: "center",
+    width: 40,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: colors.surfaceTertiary,
+    marginBottom: spacing.lg,
+  },
+  headerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: spacing.lg,
+  },
+  heading: { color: colors.onSurface, fontSize: 22, fontFamily: fonts.display },
+  label: {
+    color: colors.brand,
+    fontSize: 10,
+    letterSpacing: 3,
+    marginBottom: spacing.sm,
+  },
+  titleInput: {
+    color: colors.onSurface,
+    fontSize: 22,
+    fontFamily: fonts.display,
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  placeRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: spacing.md,
+    marginBottom: spacing.sm,
+  },
+  placeIdx: {
+    width: 28,
+    height: 28,
+    borderRadius: 14,
+    backgroundColor: colors.brandTertiary,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  placeIdxText: { color: colors.brand, fontSize: 12, fontWeight: "700" },
+  placeInput: {
+    flex: 1,
+    color: colors.onSurface,
+    fontSize: 15,
+    backgroundColor: colors.surface,
+    borderRadius: radius.md,
+    paddingHorizontal: spacing.md,
+    paddingVertical: spacing.md,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  saveBtn: {
+    backgroundColor: colors.brand,
+    height: 52,
+    borderRadius: radius.pill,
+    alignItems: "center",
+    justifyContent: "center",
+    marginTop: spacing.md,
+    borderWidth: 1,
+    borderColor: colors.brandSecondary,
+  },
+  saveText: { color: colors.onBrand, fontWeight: "700", letterSpacing: 0.5, fontSize: 15 },
 });

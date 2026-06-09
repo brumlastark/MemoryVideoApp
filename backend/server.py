@@ -16,6 +16,7 @@ import uuid
 import base64
 import asyncio
 import subprocess
+import shutil
 import tempfile
 from pathlib import Path
 from datetime import datetime, timezone
@@ -346,6 +347,30 @@ async def delete_memory(memory_id: str):
     return {"ok": True}
 
 
+class MemoryPatch(BaseModel):
+    title: Optional[str] = None
+    clusters: Optional[List[MemoryCluster]] = None
+
+
+@api_router.patch("/memories/{memory_id}")
+async def patch_memory(memory_id: str, patch: MemoryPatch):
+    updates: dict = {}
+    if patch.title is not None:
+        updates["title"] = patch.title.strip() or "Untitled Memory"
+    if patch.clusters is not None:
+        updates["clusters"] = [c.model_dump() for c in patch.clusters]
+    if not updates:
+        raise HTTPException(400, "no fields to update")
+    # invalidate any cached mp4 since slides change
+    if "clusters" in updates or "title" in updates:
+        updates["mp4_url"] = None
+    result = await db.memories.update_one({"id": memory_id}, {"$set": updates})
+    if result.matched_count == 0:
+        raise HTTPException(404, "not found")
+    doc = await db.memories.find_one({"id": memory_id}, {"_id": 0})
+    return doc
+
+
 # ---------- MP4 export ----------
 class ExportRequest(BaseModel):
     seconds_per_photo: float = 2.5
@@ -443,12 +468,11 @@ async def export_mp4(memory_id: str, req: ExportRequest):
         logger.error(f"ffmpeg failed: {e.stderr.decode()[:500] if e.stderr else e}")
         raise HTTPException(500, "ffmpeg failed")
     finally:
-        # cleanup frames
-        for p in frames_dir.iterdir():
-            try:
-                p.unlink()
-            except Exception:
-                pass
+        # cleanup full workdir
+        try:
+            shutil.rmtree(workdir, ignore_errors=True)
+        except Exception:
+            pass
 
     public_url = f"/api/files/{out_name}"
     await db.memories.update_one({"id": memory_id}, {"$set": {"mp4_url": public_url}})
