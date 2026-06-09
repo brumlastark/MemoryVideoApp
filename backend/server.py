@@ -29,6 +29,54 @@ load_dotenv(ROOT_DIR / ".env")
 
 MEDIA_DIR = ROOT_DIR / "_media"
 MEDIA_DIR.mkdir(exist_ok=True)
+MUSIC_DIR = MEDIA_DIR / "music"
+MUSIC_DIR.mkdir(exist_ok=True)
+
+# Try to ensure ffmpeg is installed (apt-get on Debian containers — best effort)
+def _ensure_ffmpeg():
+    import shutil as _sh
+    if _sh.which("ffmpeg") is None:
+        try:
+            subprocess.run(["apt-get", "install", "-y", "ffmpeg"],
+                           check=False, capture_output=True, timeout=120)
+        except Exception:
+            pass
+
+
+def _ensure_music_tracks():
+    """Generate 4 short ambient mp3 loops with ffmpeg if missing.
+    Generated tracks are royalty-free (created locally)."""
+    tracks = {
+        "cinematic": "0.3*sin(2*PI*82.4*t)+0.2*sin(2*PI*110*t)+0.15*sin(2*PI*164.8*t)+0.1*sin(2*PI*220*t)*sin(2*PI*0.1*t)",
+        "joyful":    "0.25*sin(2*PI*261.6*t)+0.2*sin(2*PI*329.6*t)*sin(2*PI*0.5*t)+0.15*sin(2*PI*392*t)",
+        "mellow":    "0.2*sin(2*PI*146.8*t)+0.15*sin(2*PI*196*t)+0.1*sin(2*PI*246.9*t)*sin(2*PI*0.2*t)",
+        "nostalgic": "0.25*sin(2*PI*220*t)+0.2*sin(2*PI*261.6*t)*sin(2*PI*0.3*t)+0.15*sin(2*PI*329.6*t)",
+    }
+    fx = {
+        "cinematic": "tremolo=f=0.3:d=0.3,aecho=0.8:0.9:1000:0.3",
+        "joyful":    "tremolo=f=2:d=0.4,aecho=0.6:0.7:500:0.3",
+        "mellow":    "tremolo=f=0.5:d=0.5,aecho=0.7:0.7:800:0.4",
+        "nostalgic": "vibrato=f=4:d=0.3,aecho=0.7:0.8:600:0.4",
+    }
+    for name, expr in tracks.items():
+        out = MUSIC_DIR / f"{name}.mp3"
+        if out.exists():
+            continue
+        try:
+            subprocess.run(
+                ["ffmpeg", "-y", "-f", "lavfi",
+                 "-i", f"aevalsrc='{expr}:c=stereo:s=44100:d=25'",
+                 "-af", fx[name],
+                 "-c:a", "libmp3lame", "-b:a", "96k",
+                 str(out)],
+                check=False, capture_output=True, timeout=60,
+            )
+        except Exception:
+            pass
+
+
+_ensure_ffmpeg()
+_ensure_music_tracks()
 
 mongo_url = os.environ["MONGO_URL"]
 client = AsyncIOMotorClient(mongo_url)
@@ -184,9 +232,35 @@ def cluster_items(items: List[PhotoItem]) -> List[Cluster]:
 
 
 # ---------- Routes ----------
+MUSIC_TRACKS = [
+    {"id": "cinematic", "name": "Cinematic", "mood": "Epic & slow"},
+    {"id": "joyful",    "name": "Joyful",    "mood": "Bright & uplifting"},
+    {"id": "mellow",    "name": "Mellow",    "mood": "Soft & gentle"},
+    {"id": "nostalgic", "name": "Nostalgic", "mood": "Wistful & warm"},
+]
+
+
 @api_router.get("/")
 async def root():
     return {"app": "memoire", "ok": True}
+
+
+@api_router.get("/music")
+async def list_music():
+    out = []
+    for t in MUSIC_TRACKS:
+        path = MUSIC_DIR / f"{t['id']}.mp3"
+        if path.exists():
+            out.append({**t, "url": f"/api/music/{t['id']}.mp3"})
+    return {"tracks": out}
+
+
+@api_router.get("/music/{filename}")
+async def get_music(filename: str):
+    path = MUSIC_DIR / filename
+    if not path.exists():
+        raise HTTPException(404, "not found")
+    return FileResponse(path, media_type="audio/mpeg")
 
 
 @api_router.post("/cluster", response_model=ClusterResponse)
@@ -350,6 +424,7 @@ async def delete_memory(memory_id: str):
 class MemoryPatch(BaseModel):
     title: Optional[str] = None
     clusters: Optional[List[MemoryCluster]] = None
+    music_track: Optional[str] = None
 
 
 @api_router.patch("/memories/{memory_id}")
@@ -359,19 +434,20 @@ async def patch_memory(memory_id: str, patch: MemoryPatch):
         updates["title"] = patch.title.strip() or "Untitled Memory"
     if patch.clusters is not None:
         updates["clusters"] = [c.model_dump() for c in patch.clusters]
+    if patch.music_track is not None:
+        updates["music_track"] = patch.music_track.strip() or None
     if not updates:
         raise HTTPException(400, "no fields to update")
-    # invalidate any cached mp4 since slides change
-    if "clusters" in updates or "title" in updates:
-        existing = await db.memories.find_one({"id": memory_id}, {"_id": 0, "mp4_url": 1})
-        old_url = (existing or {}).get("mp4_url")
-        if old_url:
-            try:
-                fname = old_url.rsplit("/", 1)[-1]
-                (MEDIA_DIR / fname).unlink(missing_ok=True)
-            except Exception:
-                pass
-        updates["mp4_url"] = None
+    # invalidate any cached mp4 since slides/audio change
+    existing = await db.memories.find_one({"id": memory_id}, {"_id": 0, "mp4_url": 1})
+    old_url = (existing or {}).get("mp4_url")
+    if old_url:
+        try:
+            fname = old_url.rsplit("/", 1)[-1]
+            (MEDIA_DIR / fname).unlink(missing_ok=True)
+        except Exception:
+            pass
+    updates["mp4_url"] = None
     result = await db.memories.update_one({"id": memory_id}, {"$set": updates})
     if result.matched_count == 0:
         raise HTTPException(404, "not found")
@@ -457,17 +533,41 @@ async def export_mp4(memory_id: str, req: ExportRequest):
     out_name = f"{memory_id}.mp4"
     out_path = MEDIA_DIR / out_name
 
+    # Choose music track (if set on the memory)
+    music_id = (doc.get("music_track") or "").strip().lower()
+    if music_id == "ambient":  # legacy default
+        music_id = "cinematic"
+    music_path = MUSIC_DIR / f"{music_id}.mp3" if music_id else None
+    has_music = bool(music_path and music_path.exists())
+
     def run_ffmpeg():
-        cmd = [
-            "ffmpeg", "-y",
-            "-framerate", str(fps),
-            "-i", str(frames_dir / "f_%06d.jpg"),
-            "-c:v", "libx264",
-            "-pix_fmt", "yuv420p",
-            "-crf", "23",
-            "-preset", "veryfast",
-            str(out_path),
-        ]
+        if has_music:
+            cmd = [
+                "ffmpeg", "-y",
+                "-framerate", str(fps),
+                "-i", str(frames_dir / "f_%06d.jpg"),
+                "-stream_loop", "-1",
+                "-i", str(music_path),
+                "-c:v", "libx264",
+                "-pix_fmt", "yuv420p",
+                "-crf", "23",
+                "-preset", "veryfast",
+                "-c:a", "aac", "-b:a", "128k",
+                "-shortest",
+                "-map", "0:v:0", "-map", "1:a:0",
+                str(out_path),
+            ]
+        else:
+            cmd = [
+                "ffmpeg", "-y",
+                "-framerate", str(fps),
+                "-i", str(frames_dir / "f_%06d.jpg"),
+                "-c:v", "libx264",
+                "-pix_fmt", "yuv420p",
+                "-crf", "23",
+                "-preset", "veryfast",
+                str(out_path),
+            ]
         subprocess.run(cmd, check=True, capture_output=True)
 
     try:
@@ -493,6 +593,47 @@ async def get_file(filename: str):
     if not path.exists():
         raise HTTPException(404, "not found")
     return FileResponse(path)
+
+
+@api_router.post("/memories/{memory_id}/share")
+async def share_memory(memory_id: str):
+    """Make the memory shareable. Ensures an MP4 exists (renders one if not)
+    and returns public links to both the MP4 and a web viewer page."""
+    doc = await db.memories.find_one({"id": memory_id}, {"_id": 0})
+    if not doc:
+        raise HTTPException(404, "not found")
+
+    # Render MP4 if missing
+    if not doc.get("mp4_url"):
+        try:
+            await export_mp4(memory_id, ExportRequest())
+            doc = await db.memories.find_one({"id": memory_id}, {"_id": 0})
+        except HTTPException:
+            # No clusters / no frames → still return a share URL for the photo view
+            pass
+
+    base = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
+    if not base:
+        # Fall back to the path-only — frontend will resolve with current origin
+        base = ""
+    mp4_url = doc.get("mp4_url")
+    return {
+        "share_url": f"{base}/share/{memory_id}",
+        "mp4_url": f"{base}{mp4_url}" if mp4_url else None,
+        "memory_url": f"{base}/api/memories/{memory_id}",
+    }
+
+
+@api_router.get("/share/{memory_id}")
+async def share_get(memory_id: str):
+    """Public read-only view of a shared memory (JSON, no thumbnails to keep
+    it light). The frontend /share/[id] route consumes this."""
+    doc = await db.memories.find_one(
+        {"id": memory_id}, {"_id": 0, "photo_thumbnails": 0}
+    )
+    if not doc:
+        raise HTTPException(404, "not found")
+    return doc
 
 
 app.include_router(api_router)

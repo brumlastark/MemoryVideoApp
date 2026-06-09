@@ -340,6 +340,168 @@ def test_patch_end_to_end_unknown_to_paris_then_export(session):
         session.delete(f"{API}/memories/{mid}")
 
 
+# ---------- Iteration 3: Music ----------
+def test_list_music(session):
+    r = session.get(f"{API}/music")
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert "tracks" in j
+    tracks = j["tracks"]
+    assert len(tracks) == 4, f"expected 4 tracks, got {len(tracks)}"
+    ids = {t["id"] for t in tracks}
+    assert ids == {"cinematic", "joyful", "mellow", "nostalgic"}, f"got {ids}"
+    for t in tracks:
+        assert "name" in t and "mood" in t and "url" in t
+        assert t["url"].startswith("/api/music/")
+        assert t["url"].endswith(".mp3")
+
+
+def test_get_music_file(session):
+    r = session.get(f"{API}/music/cinematic.mp3")
+    assert r.status_code == 200, r.text
+    ct = r.headers.get("content-type", "")
+    assert "audio/mpeg" in ct, f"unexpected content-type: {ct}"
+    assert len(r.content) > 1000, "mp3 body too small"
+
+
+def test_get_music_404(session):
+    r = session.get(f"{API}/music/nonexistent.mp3")
+    assert r.status_code == 404
+
+
+# ---------- Iteration 3: PATCH music_track ----------
+def test_patch_music_track_persists_and_clears_mp4(session, state):
+    mem_id = state["memory_id"]
+    # First, ensure there's an mp4 to clear by exporting
+    rx = session.post(f"{API}/memories/{mem_id}/export",
+                      json={"seconds_per_photo": 1.0, "fps": 12}, timeout=120)
+    assert rx.status_code == 200, rx.text
+    pre = session.get(f"{API}/memories/{mem_id}").json()
+    assert pre.get("mp4_url"), "mp4_url should be set after export"
+
+    r = session.patch(f"{API}/memories/{mem_id}", json={"music_track": "joyful"})
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert j.get("music_track") == "joyful"
+    assert j.get("mp4_url") in (None, ""), "mp4_url should be cleared on music change"
+    assert "_id" not in j
+    # GET verifies persistence
+    g = session.get(f"{API}/memories/{mem_id}").json()
+    assert g.get("music_track") == "joyful"
+
+
+def test_patch_music_track_empty_stores_null(session, state):
+    mem_id = state["memory_id"]
+    r = session.patch(f"{API}/memories/{mem_id}", json={"music_track": "   "})
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert j.get("music_track") in (None, ""), f"expected null/empty, got {j.get('music_track')!r}"
+    # Set it back for downstream tests
+    session.patch(f"{API}/memories/{mem_id}", json={"music_track": "joyful"})
+
+
+# ---------- Iteration 3: Share ----------
+def test_share_renders_mp4_and_returns_urls(session, state):
+    mem_id = state["memory_id"]
+    # Ensure mp4 not present
+    session.patch(f"{API}/memories/{mem_id}", json={"music_track": "joyful"})
+    r = session.post(f"{API}/memories/{mem_id}/share", timeout=180)
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert j.get("share_url") and j.get("mp4_url") and j.get("memory_url")
+    assert j["share_url"].endswith(f"/share/{mem_id}")
+    assert j["mp4_url"].endswith(f"/api/files/{mem_id}.mp4")
+    state["share_mp4_url"] = j["mp4_url"]
+
+
+def test_share_idempotent(session, state):
+    mem_id = state["memory_id"]
+    r1 = session.post(f"{API}/memories/{mem_id}/share", timeout=120).json()
+    r2 = session.post(f"{API}/memories/{mem_id}/share", timeout=120).json()
+    assert r1["share_url"] == r2["share_url"]
+    assert r1["mp4_url"] == r2["mp4_url"]
+
+
+def test_share_nonexistent_404(session):
+    r = session.post(f"{API}/memories/does-not-exist-{uuid.uuid4()}/share")
+    assert r.status_code == 404
+
+
+def test_share_get_returns_memory_without_thumbnails(session, state):
+    mem_id = state["memory_id"]
+    r = session.get(f"{API}/share/{mem_id}")
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert "_id" not in j
+    assert "photo_thumbnails" not in j
+    assert "title" in j
+    assert "clusters" in j
+    assert "music_track" in j
+    assert "mp4_url" in j
+
+
+def test_share_get_nonexistent_404(session):
+    r = session.get(f"{API}/share/does-not-exist-{uuid.uuid4()}")
+    assert r.status_code == 404
+
+
+# ---------- Iteration 3: E2E MP4 with music ----------
+def test_e2e_mp4_with_music(session):
+    """Create memory with music_track='joyful' + 1 cluster + 1 photo, share,
+    then fetch the MP4 and verify it's > 5KB and (if ffprobe is available)
+    has an aac audio stream."""
+    photo_b64 = _make_jpeg_b64(42)
+    cluster_id = str(uuid.uuid4())
+    payload = {
+        "title": "TEST_E2E Music Memory",
+        "clusters": [{
+            "id": cluster_id,
+            "place_name": "Paris, France",
+            "lat": 48.8566,
+            "lng": 2.3522,
+            "photo_ids": ["m1"],
+            "start_ts": time.time(),
+            "end_ts": time.time() + 60,
+        }],
+        "photo_thumbnails": {"m1": photo_b64},
+        "music_track": "joyful",
+        "duration_seconds": 3.0,
+    }
+    rc = session.post(f"{API}/memories", json=payload)
+    assert rc.status_code == 200, rc.text
+    mid = rc.json()["id"]
+    try:
+        rs = session.post(f"{API}/memories/{mid}/share", timeout=180)
+        assert rs.status_code == 200, rs.text
+        sj = rs.json()
+        assert sj.get("mp4_url")
+        # Fetch the MP4
+        rf = session.get(f"{API}/files/{mid}.mp4", timeout=60)
+        assert rf.status_code == 200
+        ct = rf.headers.get("content-type", "")
+        assert "video/mp4" in ct or "application/octet-stream" in ct, f"unexpected ct: {ct}"
+        assert len(rf.content) > 5 * 1024, f"mp4 too small: {len(rf.content)} bytes"
+        # ffprobe — assert aac audio stream is present
+        import shutil as _sh
+        import subprocess as _sp
+        import tempfile as _tf
+        if _sh.which("ffprobe"):
+            with _tf.NamedTemporaryFile(suffix=".mp4", delete=False) as tf:
+                tf.write(rf.content)
+                tf.flush()
+                probe = _sp.run(
+                    ["ffprobe", "-v", "error", "-show_entries",
+                     "stream=codec_type,codec_name", "-of", "default=nw=1",
+                     tf.name],
+                    capture_output=True, text=True, timeout=30,
+                )
+                out = probe.stdout
+                assert "codec_type=audio" in out, f"no audio stream: {out}"
+                assert "aac" in out.lower(), f"no aac codec: {out}"
+    finally:
+        session.delete(f"{API}/memories/{mid}")
+
+
 # ---------- Delete ----------
 def test_delete_memory(session, state):
     r = session.delete(f"{API}/memories/{state['memory_id']}")

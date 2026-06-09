@@ -29,6 +29,8 @@ import { useLocalSearchParams, useRouter } from "expo-router";
 import { Ionicons } from "@expo/vector-icons";
 import * as Sharing from "expo-sharing";
 import * as FileSystem from "expo-file-system/legacy";
+import * as Clipboard from "expo-clipboard";
+import { useAudioPlayer } from "expo-audio";
 
 import { API, BACKEND_URL, colors, fonts, heroImages, radius, spacing } from "@/src/theme";
 
@@ -44,6 +46,7 @@ type Memory = {
   title: string;
   clusters: { id: string; place_name: string; lat?: number; lng?: number; photo_ids: string[] }[];
   photo_thumbnails: Record<string, string>;
+  music_track?: string | null;
   mp4_url?: string;
 };
 
@@ -64,7 +67,28 @@ export default function PlayerScreen() {
   const [exporting, setExporting] = useState(false);
   const [exportUrl, setExportUrl] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
+  const [shareLinkToast, setShareLinkToast] = useState<string | null>(null);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Background music
+  const musicUrl =
+    memory?.music_track && memory.music_track !== "ambient"
+      ? `${BACKEND_URL}/api/music/${memory.music_track}.mp3`
+      : null;
+  const musicPlayer = useAudioPlayer(musicUrl);
+
+  useEffect(() => {
+    if (!musicPlayer) return;
+    try {
+      musicPlayer.loop = true;
+      musicPlayer.volume = 0.7;
+      if (playing && musicUrl) {
+        musicPlayer.play();
+      } else {
+        musicPlayer.pause();
+      }
+    } catch {}
+  }, [playing, musicPlayer, musicUrl]);
 
   useEffect(() => {
     fetch(`${API}/memories/${id}`)
@@ -164,6 +188,28 @@ export default function PlayerScreen() {
       }
     } catch (e) {
       console.warn("share", e);
+    }
+  };
+
+  const shareLink = async () => {
+    if (!memory) return;
+    try {
+      const r = await fetch(`${API}/memories/${memory.id}/share`, { method: "POST" });
+      const j = await r.json();
+      const url = `${BACKEND_URL}${j.share_url || `/share/${memory.id}`}`;
+      await Clipboard.setStringAsync(url);
+      setShareLinkToast("Link copied to clipboard");
+      setTimeout(() => setShareLinkToast(null), 2500);
+      if (j.mp4_url && !exportUrl) {
+        setExportUrl(j.mp4_url);
+      }
+      // Also offer OS share sheet
+      const canShare = await Sharing.isAvailableAsync();
+      if (canShare) {
+        await Sharing.shareAsync(url, { dialogTitle: memory.title });
+      }
+    } catch (e) {
+      console.warn("share link", e);
     }
   };
 
@@ -285,10 +331,24 @@ export default function PlayerScreen() {
                   )}
                 </Pressable>
               )}
+              <Pressable onPress={shareLink} style={styles.ctrlBtn} testID="player-link-btn">
+                <Ionicons name="link-outline" size={20} color={colors.brand} />
+              </Pressable>
             </View>
-            <Text style={styles.titleSm}>{memory.title}</Text>
+            <Text style={styles.titleSm}>
+              {memory.music_track && memory.music_track !== "ambient"
+                ? `🎵 ${memory.music_track.toUpperCase()}  ·  ${memory.title}`
+                : memory.title}
+            </Text>
           </View>
         </>
+      )}
+
+      {shareLinkToast && (
+        <View style={[styles.toast, { bottom: insets.bottom + 180 }]} pointerEvents="none">
+          <Ionicons name="checkmark-circle" size={16} color={colors.brand} />
+          <Text style={styles.toastText}>{shareLinkToast}</Text>
+        </View>
       )}
 
       <EditSheet

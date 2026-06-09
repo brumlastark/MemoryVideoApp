@@ -1,0 +1,45 @@
+{
+  "summary": "Backend-only testing of Memoire iteration 3 — music tracks, share-via-link, music_track PATCH, and MP4-with-audio rendering. Extended /app/backend/tests/test_memoire_backend.py with 11 new tests (29 total). All 29 pass at 100% against EXPO_PUBLIC_BACKEND_URL. Verified: GET /api/music returns 4 tracks (cinematic/joyful/mellow/nostalgic) with /api/music/ urls; GET /api/music/cinematic.mp3 -> 200 audio/mpeg; GET /api/music/nonexistent.mp3 -> 404; PATCH music_track='joyful' persists and clears mp4_url; PATCH music_track='   ' stores null; POST /share renders MP4, returns {share_url:/share/{id}, mp4_url:/api/files/{id}.mp4, memory_url}; share is idempotent (same urls on 2nd call); POST /share on missing id -> 404; GET /api/share/{id} excludes _id + photo_thumbnails, includes title/clusters/music_track/mp4_url; GET /api/share/nonexistent -> 404; E2E create memory(music_track=joyful, 1 cluster, 1 photo) -> /share -> /api/files/{id}.mp4 is > 5KB, content-type video/mp4, and ffprobe confirms an AAC audio stream is muxed in. All 18 prior regression tests still pass.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "POST /api/memories/{id}/share", "issue": "When PUBLIC_BASE_URL is not set, mp4_url/share_url/memory_url are returned as RELATIVE paths (e.g. '/share/{id}', '/api/files/{id}.mp4'). Frontend must resolve them against the current origin. Spec accepts this; just flagging as a contract note."},
+      {"endpoint": "POST /api/memories/{id}/share", "issue": "If a memory has no clusters, share_memory swallows the 400 from export_mp4 and returns share_url+memory_url but mp4_url=null. This is benign but worth documenting — share still works for photo-only views."},
+      {"endpoint": "GET /api/music", "issue": "Endpoint silently skips any track whose .mp3 is missing on disk (filters by path.exists()). If ffmpeg generation failed at startup the list would be short without a server-side error. Consider logging a warning."},
+      {"endpoint": "PATCH /api/memories/{id}", "issue": "(carried from iter 2) Orphan MP4 files remain in MEDIA_DIR after mp4_url is cleared — unlink succeeds in patch_memory only if old_url path resolves; verified working in iter 2 trace. Low-risk housekeeping."},
+      {"endpoint": "POST /api/memories", "issue": "(carried) Returns 200 instead of 201; no unique index on memories.id."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_memoire_backend.py",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "action_items": [
+    "Optional: standardise POST /api/memories to 201 + unique index on memories.id (carried).",
+    "Optional: log a warning in _ensure_music_tracks() if ffmpeg returns non-zero so a missing track is observable.",
+    "Optional: have POST /share return a clear flag (e.g. mp4_url=null + reason) when MP4 cannot be rendered due to missing clusters/frames, instead of silently dropping the 400."
+  ],
+  "critical_code_review_comments": [
+    "share endpoint correctly excludes _id via projection and triggers MP4 render lazily; idempotency works because export_mp4 overwrites the same {id}.mp4 path and stores the same mp4_url.",
+    "MemoryPatch.music_track uses Optional[str] + .strip() or None — empty/whitespace correctly persists as None, matching spec.",
+    "FFmpeg invocation uses -stream_loop -1 -shortest -map 0:v:0 -map 1:a:0 — sound design is correct (audio loops to video length, never the other way).",
+    "GET /api/share/{id} projection excludes both _id and photo_thumbnails — verified.",
+    "Music files (cinematic/joyful/mellow/nostalgic).mp3 are generated at module import via _ensure_music_tracks(); confirmed present in /app/backend/_media/music/.",
+    "ffprobe confirms muxed AAC audio stream in shared MP4 — music is actually baked into the video."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_memoire_backend.py (added 11 iteration-3 test cases: music list/file/404, PATCH music_track persistence + null, share render+urls, share idempotency, share 404, share GET, share GET 404, E2E MP4 with AAC audio via ffprobe)"
+  ],
+  "success_rate": {"backend": "100% (29/29)", "frontend": "n/a (not requested)"},
+  "seed_data_creation": "Tests reuse the shared TEST_Paris Trip memory across PATCH/share/idempotency cases and create a separate TEST_E2E Music Memory for the ffprobe verification; both are deleted in teardown. The shared memory is deleted by test_delete_memory at the end.",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Backend fully green at 29/29 against EXPO_PUBLIC_BACKEND_URL. New iter-3 endpoints (GET /api/music, GET /api/music/{filename}, POST /api/memories/{id}/share, GET /api/share/{id}) and PATCH music_track all behave per spec. Audio is verified end-to-end via ffprobe (AAC stream present in the rendered MP4). For frontend testing (drag-to-reorder via react-native-draggable-flatlist, music picker UI, share modal/viewer at /share/[id]) use mobile viewport 375x667 and testID selectors.",
+  "rca_of_issue": "No bugs found. Iteration 3 implementation matches the stated contract end-to-end including ffmpeg audio muxing (verified via ffprobe codec_name=aac in the muxed MP4)."
+}

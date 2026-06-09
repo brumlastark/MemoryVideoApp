@@ -5,7 +5,6 @@ import {
   StyleSheet,
   Pressable,
   ScrollView,
-  FlatList,
   ActivityIndicator,
   TextInput,
   KeyboardAvoidingView,
@@ -21,6 +20,11 @@ import { BlurView } from "expo-blur";
 
 import { API, colors, fonts, heroImages, radius, spacing } from "@/src/theme";
 import { memoryDraft, ClusterPreview, MediaItem } from "@/src/store/memoryDraft";
+import { MusicPicker } from "@/src/components/MusicPicker";
+import DraggableFlatList, {
+  RenderItemParams,
+  ScaleDecorator,
+} from "react-native-draggable-flatlist";
 
 export default function ClusteringScreen() {
   const router = useRouter();
@@ -50,6 +54,12 @@ export default function ClusteringScreen() {
   const updateClusterName = (id: string, name: string) => {
     setClusters((prev) =>
       prev.map((c) => (c.id === id ? { ...c, placeName: name } : c))
+    );
+  };
+
+  const reorderCluster = (id: string, newOrder: string[]) => {
+    setClusters((prev) =>
+      prev.map((c) => (c.id === id ? { ...c, bestIds: newOrder } : c))
     );
   };
 
@@ -175,7 +185,7 @@ export default function ClusteringScreen() {
           end_ts: c.endTs,
         })),
         photo_thumbnails: photoThumbnails,
-        music_track: "ambient",
+        music_track: musicTrack || null,
         duration_seconds: clusters.reduce((s, c) => s + c.bestIds.length * 2.5 + 3, 0),
       };
 
@@ -260,12 +270,18 @@ export default function ClusteringScreen() {
             across {items.length} moments
           </Text>
 
+          <MusicPicker
+            selectedId={musicTrack}
+            onSelect={(id) => setMusicTrack(id)}
+          />
+
           {clusters.map((c, idx) => (
             <ClusterCard
               key={c.id}
               cluster={c}
               index={idx}
               onRename={(name) => updateClusterName(c.id, name)}
+              onReorder={(newOrder) => reorderCluster(c.id, newOrder)}
             />
           ))}
         </ScrollView>
@@ -304,10 +320,12 @@ function ClusterCard({
   cluster,
   index,
   onRename,
+  onReorder,
 }: {
   cluster: ClusterPreview;
   index: number;
   onRename: (name: string) => void;
+  onReorder: (newOrder: string[]) => void;
 }) {
   const items = memoryDraft.get().items;
   const best = cluster.bestIds
@@ -398,23 +416,40 @@ function ClusterCard({
           </View>
         </View>
       </View>
-      <FlatList
+      <DraggableFlatList
         data={best}
         keyExtractor={(i) => i.id}
         horizontal
         showsHorizontalScrollIndicator={false}
-        contentContainerStyle={{ gap: spacing.sm, padding: spacing.md }}
-        renderItem={({ item, index: i }) => (
-          <View style={cardStyles.thumb}>
-            <Image source={{ uri: item.uri }} style={StyleSheet.absoluteFill} contentFit="cover" />
-            {i === 0 && (
-              <View style={cardStyles.bestBadge}>
-                <Ionicons name="sparkles" size={10} color={colors.onBrand} />
-                <Text style={cardStyles.bestText}>BEST</Text>
-              </View>
-            )}
-          </View>
-        )}
+        activationDistance={6}
+        containerStyle={{ paddingVertical: spacing.sm }}
+        contentContainerStyle={{ gap: spacing.sm, paddingHorizontal: spacing.md }}
+        onDragEnd={({ data }) => onReorder(data.map((d) => d.id))}
+        renderItem={({ item, drag, isActive, getIndex }: RenderItemParams<MediaItem>) => {
+          const i = getIndex() ?? 0;
+          return (
+            <ScaleDecorator>
+              <Pressable
+                onLongPress={drag}
+                delayLongPress={120}
+                disabled={isActive}
+                style={[cardStyles.thumb, isActive && { opacity: 0.7 }]}
+                testID={`cluster-${cluster.id}-thumb-${i}`}
+              >
+                <Image source={{ uri: item.uri }} style={StyleSheet.absoluteFill} contentFit="cover" />
+                {i === 0 && (
+                  <View style={cardStyles.bestBadge}>
+                    <Ionicons name="sparkles" size={10} color={colors.onBrand} />
+                    <Text style={cardStyles.bestText}>BEST</Text>
+                  </View>
+                )}
+                <View style={cardStyles.dragHandle}>
+                  <Ionicons name="reorder-three" size={14} color={colors.onSurface} />
+                </View>
+              </Pressable>
+            </ScaleDecorator>
+          );
+        }}
       />
     </View>
   );
@@ -512,4 +547,9 @@ const cardStyles = StyleSheet.create({
     flexDirection: "row", alignItems: "center", gap: 3,
   },
   bestText: { color: colors.onBrand, fontSize: 9, fontWeight: "700", letterSpacing: 0.5 },
+  dragHandle: {
+    position: "absolute", bottom: 4, right: 4,
+    backgroundColor: "rgba(0,0,0,0.55)", borderRadius: 8,
+    paddingHorizontal: 3, paddingVertical: 1,
+  },
 });
