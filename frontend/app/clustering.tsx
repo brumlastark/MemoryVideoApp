@@ -36,6 +36,7 @@ export default function ClusteringScreen() {
   const [progress, setProgress] = useState("");
   const [title, setTitle] = useState("");
   const [editingTitle, setEditingTitle] = useState(false);
+  const [musicTrack, setMusicTrack] = useState<string | null>("cinematic");
   const items = memoryDraft.get().items;
 
   const computedTitle = useMemo(() => {

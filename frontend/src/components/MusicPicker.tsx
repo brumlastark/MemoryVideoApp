@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useCallback } from "react";
 import {
   View,
   Text,
@@ -9,6 +9,8 @@ import {
 } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
 import { useAudioPlayer } from "expo-audio";
+import * as DocumentPicker from "expo-document-picker";
+import * as Haptics from "expo-haptics";
 
 import { API, BACKEND_URL, colors, fonts, radius, spacing } from "@/src/theme";
 
@@ -17,6 +19,7 @@ export type MusicTrack = {
   name: string;
   mood: string;
   url: string;
+  custom?: boolean;
 };
 
 export function MusicPicker({
