@@ -12,9 +12,9 @@ Like iOS Memories, but better: pick a holiday's photos & videos, the app auto-cl
 ## Flow
 1. **Library (`/`)** — cinematic hero, list of saved memory films, gold "Create Memory" FAB.
 2. **Picker (`/picker`)** — multi-select photos/videos from gallery with EXIF GPS + timestamp, 3-col grid, glass footer CTA.
-3. **Clustering (`/clustering`)** — calls `/api/cluster` (haversine + time gap), `/api/score` (Claude vision picks best 4), `/api/geocode` (Nominatim → city, country). Editable memory title; per-cluster editable place name (tap to rename when GPS gives "Unknown"). **Soundtrack picker** (4 moods, tap-to-preview). **Drag-to-reorder photos** within each cluster (long-press a thumb).
+3. **Clustering (`/clustering`)** — calls `/api/cluster` (haversine + time gap), `/api/score` (Claude vision picks best 4), `/api/geocode` (Nominatim → city, country). Editable memory title; per-cluster editable place name (tap to rename when GPS gives "Unknown"). **Soundtrack picker** (4 bundled moods + upload your own MP3, tap-to-preview). **Drag-to-reorder photos** within each cluster (long-press a thumb). **Up/down arrows** on each cluster header reorder the entire location in the timeline.
 4. **Player (`/player`)** — full-screen cinematic playback with title slide → animated map zoom-in → Ken Burns photos + place labels. **Background music loops** through the chosen track. Tap to reveal glass controls: close, progress dots, restart, **edit** (rename title/locations live), play/pause, download MP4, **share link** (copies the public share URL + opens OS share sheet).
-5. **MP4 Export** — backend renders title card + map cards + photos via Pillow, then muxes the chosen music track in with ffmpeg (`-stream_loop -1 -shortest -c:a aac`).
+5. **MP4 Export** — backend renders title card + map cards + photos via Pillow, then muxes the chosen music track (bundled OR uploaded) in with ffmpeg (`-stream_loop -1 -shortest -c:a aac`).
 6. **Public Share Page (`/share/[id]`)** — web-friendly read-only viewer; auto-plays the MP4 with native controls. "Open App" CTA. Powered by `GET /api/share/{id}` which excludes thumbnails for a lighter payload.
 
 ## Backend API (all under `/api`)
@@ -29,7 +29,8 @@ Like iOS Memories, but better: pick a holiday's photos & videos, the app auto-cl
 - `GET /files/{filename}` — serve generated MP4
 
 ## Testing
-- **29/29** backend tests pass (`/app/backend/tests/test_memoire_backend.py`). Includes ffprobe verification that the MP4 contains a real AAC audio stream.
+- **37/37** backend tests pass (`/app/backend/tests/test_memoire_backend.py`). Includes ffprobe verification that the MP4 contains a real AAC audio stream (both bundled and custom-uploaded music).
 
 ## Smart enhancement
 The share-link feature is the growth loop: a recipient gets a beautiful auto-playing memory video without installing anything, then sees a gold "Open App" CTA — turning every shared memory into a viral acquisition surface.
+turning every shared memory into a viral acquisition surface.

@@ -4,7 +4,7 @@ vision via emergentintegrations, reverse geocode via OSM Nominatim, persist
 memories to MongoDB, and (optional) compose an MP4 with ffmpeg.
 """
 
-from fastapi import FastAPI, APIRouter, HTTPException, UploadFile, File
+from fastapi import FastAPI, APIRouter, HTTPException, UploadFile, File, Form
 from fastapi.responses import FileResponse, JSONResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
@@ -291,7 +291,7 @@ async def get_music(filename: str):
 
 
 @api_router.post("/music/upload")
-async def upload_music(file: UploadFile = File(...), name: Optional[str] = None):
+async def upload_music(file: UploadFile = File(...), name: Optional[str] = Form(None)):
     """Accept a user-uploaded audio file (mp3/m4a/wav) and store it as a
     custom music track."""
     if not file.filename:
