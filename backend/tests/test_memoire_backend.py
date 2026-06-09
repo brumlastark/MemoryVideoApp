@@ -514,3 +514,184 @@ def test_delete_memory(session, state):
 def test_delete_nonexistent_returns_404(session):
     r = session.delete(f"{API}/memories/does-not-exist-{uuid.uuid4()}")
     assert r.status_code == 404
+
+
+# ---------- Iteration 4: Custom music upload ----------
+# Helper: path to a small real mp3 we can re-use as the upload source
+_BUNDLED_MP3 = "/app/backend/_media/music/cinematic.mp3"
+
+
+def _upload_custom_mp3(session, name: str = "TEST_my_song") -> dict:
+    """Upload the bundled cinematic.mp3 as a custom track. Returns response json."""
+    with open(_BUNDLED_MP3, "rb") as f:
+        files = {"file": ("my_song.mp3", f, "audio/mpeg")}
+        data = {"name": name}
+        # Use a fresh session: requests Session has Content-Type=application/json
+        # set globally which interferes with multipart; use raw requests.post.
+        r = requests.post(f"{API}/music/upload", files=files, data=data, timeout=60)
+    return r
+
+
+def test_list_music_has_custom_field(session):
+    """Every bundled track now includes custom=False boolean."""
+    r = session.get(f"{API}/music")
+    assert r.status_code == 200, r.text
+    tracks = r.json()["tracks"]
+    bundled = [t for t in tracks if t["id"] in {"cinematic", "joyful", "mellow", "nostalgic"}]
+    assert len(bundled) == 4
+    for t in bundled:
+        assert "custom" in t, f"missing 'custom' on {t['id']}"
+        assert t["custom"] is False, f"bundled {t['id']} should have custom=False"
+
+
+def test_upload_custom_music_roundtrip(session, state):
+    """Upload mp3 -> appears in list with custom=True -> file fetchable."""
+    r = _upload_custom_mp3(session, "TEST_roundtrip")
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert j["id"].startswith("custom_"), f"id missing prefix: {j['id']}"
+    assert j["name"] == "TEST_roundtrip"
+    assert j["filename"] == "my_song.mp3"
+    assert j["url"] == f"/api/music/{j['id']}.mp3"
+    assert j["custom"] is True
+    assert j["mood"] == "Your upload"
+    track_id = j["id"]
+    state["custom_track_id"] = track_id
+
+    # GET /api/music includes the uploaded track with custom=True
+    lr = session.get(f"{API}/music")
+    assert lr.status_code == 200
+    tracks = lr.json()["tracks"]
+    matches = [t for t in tracks if t["id"] == track_id]
+    assert matches, f"uploaded track {track_id} missing from list"
+    assert matches[0]["custom"] is True
+    assert matches[0]["name"] == "TEST_roundtrip"
+
+    # GET /api/music/{id}.mp3 returns 200 audio/mpeg
+    fr = session.get(f"{API}/music/{track_id}.mp3", timeout=30)
+    assert fr.status_code == 200
+    assert "audio/mpeg" in fr.headers.get("content-type", "")
+    assert len(fr.content) > 1000
+
+
+def test_upload_rejects_non_audio_content_type():
+    """Posting a text/plain file should return 400."""
+    files = {"file": ("hack.txt", b"this is not audio", "text/plain")}
+    r = requests.post(f"{API}/music/upload", files=files, timeout=30)
+    assert r.status_code == 400, f"expected 400, got {r.status_code}: {r.text}"
+
+
+def test_upload_rejects_empty_file():
+    """Empty body should return 400."""
+    files = {"file": ("empty.mp3", b"", "audio/mpeg")}
+    r = requests.post(f"{API}/music/upload", files=files, timeout=30)
+    assert r.status_code == 400, f"expected 400, got {r.status_code}: {r.text}"
+
+
+def test_delete_bundled_track_returns_400(session):
+    """Only custom tracks are deletable — bundled 'cinematic' -> 400."""
+    r = session.delete(f"{API}/music/cinematic")
+    assert r.status_code == 400, r.text
+    # And bundled file still works
+    fr = session.get(f"{API}/music/cinematic.mp3")
+    assert fr.status_code == 200
+
+
+def test_delete_custom_nonexistent_returns_404(session):
+    r = session.delete(f"{API}/music/custom_nonexistent")
+    assert r.status_code == 404, r.text
+
+
+def test_delete_custom_music_removes_file_and_is_idempotent(session, state):
+    """Delete the custom track uploaded earlier and verify cleanup + idempotency."""
+    track_id = state.get("custom_track_id")
+    if not track_id:
+        # Upload a fresh one for this test if previous didn't set state
+        up = _upload_custom_mp3(session, "TEST_to_delete")
+        assert up.status_code == 200
+        track_id = up.json()["id"]
+
+    # First delete -> ok
+    r = session.delete(f"{API}/music/{track_id}")
+    assert r.status_code == 200, r.text
+    assert r.json().get("ok") is True
+
+    # Track removed from listing
+    lr = session.get(f"{API}/music")
+    assert lr.status_code == 200
+    assert not any(t["id"] == track_id for t in lr.json()["tracks"])
+
+    # File no longer fetchable
+    fr = session.get(f"{API}/music/{track_id}.mp3")
+    assert fr.status_code == 404
+
+    # Idempotency — second delete returns 404
+    r2 = session.delete(f"{API}/music/{track_id}")
+    assert r2.status_code == 404
+    state.pop("custom_track_id", None)
+
+
+def test_e2e_custom_music_baked_into_mp4(session):
+    """Upload custom mp3 -> create memory using it -> share -> ffprobe aac stream
+    -> cleanup."""
+    # 1) Upload
+    up = _upload_custom_mp3(session, "TEST_e2e_custom")
+    assert up.status_code == 200, up.text
+    track_id = up.json()["id"]
+
+    photo_b64 = _make_jpeg_b64(77)
+    cluster_id = str(uuid.uuid4())
+    mem_id = None
+    try:
+        # 2) Create memory referencing the custom track
+        payload = {
+            "title": "TEST_E2E Custom Music",
+            "clusters": [{
+                "id": cluster_id,
+                "place_name": "Paris, France",
+                "lat": 48.8566,
+                "lng": 2.3522,
+                "photo_ids": ["c1"],
+                "start_ts": time.time(),
+                "end_ts": time.time() + 60,
+            }],
+            "photo_thumbnails": {"c1": photo_b64},
+            "music_track": track_id,
+            "duration_seconds": 3.0,
+        }
+        rc = session.post(f"{API}/memories", json=payload)
+        assert rc.status_code == 200, rc.text
+        mem_id = rc.json()["id"]
+        assert rc.json().get("music_track") == track_id
+
+        # 3) Share -> renders MP4 with custom music
+        rs = session.post(f"{API}/memories/{mem_id}/share", timeout=180)
+        assert rs.status_code == 200, rs.text
+        sj = rs.json()
+        assert sj.get("mp4_url", "").endswith(f"/api/files/{mem_id}.mp4")
+
+        # 4) Fetch + ffprobe — aac audio stream present
+        rf = session.get(f"{API}/files/{mem_id}.mp4", timeout=60)
+        assert rf.status_code == 200
+        assert len(rf.content) > 5 * 1024
+        import shutil as _sh
+        import subprocess as _sp
+        import tempfile as _tf
+        assert _sh.which("ffprobe"), "ffprobe required for this test"
+        with _tf.NamedTemporaryFile(suffix=".mp4", delete=False) as tf:
+            tf.write(rf.content)
+            tf.flush()
+            probe = _sp.run(
+                ["ffprobe", "-v", "error", "-show_entries",
+                 "stream=codec_type,codec_name", "-of", "default=nw=1",
+                 tf.name],
+                capture_output=True, text=True, timeout=30,
+            )
+            out = probe.stdout
+            assert "codec_type=audio" in out, f"no audio stream: {out}"
+            assert "aac" in out.lower(), f"no aac codec: {out}"
+    finally:
+        # 5) Cleanup memory and custom track
+        if mem_id:
+            session.delete(f"{API}/memories/{mem_id}")
+        session.delete(f"{API}/music/{track_id}")

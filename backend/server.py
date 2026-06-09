@@ -4,7 +4,7 @@ vision via emergentintegrations, reverse geocode via OSM Nominatim, persist
 memories to MongoDB, and (optional) compose an MP4 with ffmpeg.
 """
 
-from fastapi import FastAPI, APIRouter, HTTPException
+from fastapi import FastAPI, APIRouter, HTTPException, UploadFile, File
 from fastapi.responses import FileResponse, JSONResponse
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
@@ -32,15 +32,30 @@ MEDIA_DIR.mkdir(exist_ok=True)
 MUSIC_DIR = MEDIA_DIR / "music"
 MUSIC_DIR.mkdir(exist_ok=True)
 
-# Try to ensure ffmpeg is installed (apt-get on Debian containers — best effort)
+# Try to ensure ffmpeg is installed AND functional (apt-get on Debian
+# containers — best effort, since libblas can occasionally be pruned and
+# ffmpeg may exist on PATH but fail to load shared libs).
 def _ensure_ffmpeg():
     import shutil as _sh
-    if _sh.which("ffmpeg") is None:
+
+    def _works() -> bool:
         try:
-            subprocess.run(["apt-get", "install", "-y", "ffmpeg"],
-                           check=False, capture_output=True, timeout=120)
+            r = subprocess.run(["ffmpeg", "-version"],
+                               capture_output=True, timeout=10)
+            return r.returncode == 0
         except Exception:
-            pass
+            return False
+
+    if _sh.which("ffmpeg") and _works():
+        return
+    try:
+        subprocess.run(["dpkg", "--configure", "-a"],
+                       check=False, capture_output=True, timeout=60)
+        subprocess.run(["apt-get", "install", "-y", "--reinstall",
+                        "libblas3", "ffmpeg"],
+                       check=False, capture_output=True, timeout=180)
+    except Exception:
+        pass
 
 
 def _ensure_music_tracks():
@@ -248,10 +263,22 @@ async def root():
 @api_router.get("/music")
 async def list_music():
     out = []
+    # bundled
     for t in MUSIC_TRACKS:
         path = MUSIC_DIR / f"{t['id']}.mp3"
         if path.exists():
-            out.append({**t, "url": f"/api/music/{t['id']}.mp3"})
+            out.append({**t, "url": f"/api/music/{t['id']}.mp3", "custom": False})
+    # custom uploads persisted in mongo
+    cursor = db.custom_music.find({}, {"_id": 0}).sort("created_at", -1)
+    customs = await cursor.to_list(50)
+    for c in customs:
+        out.append({
+            "id": c["id"],
+            "name": c.get("name") or "Custom Track",
+            "mood": "Your upload",
+            "url": f"/api/music/{c['id']}.mp3",
+            "custom": True,
+        })
     return {"tracks": out}
 
 
@@ -261,6 +288,74 @@ async def get_music(filename: str):
     if not path.exists():
         raise HTTPException(404, "not found")
     return FileResponse(path, media_type="audio/mpeg")
+
+
+@api_router.post("/music/upload")
+async def upload_music(file: UploadFile = File(...), name: Optional[str] = None):
+    """Accept a user-uploaded audio file (mp3/m4a/wav) and store it as a
+    custom music track."""
+    if not file.filename:
+        raise HTTPException(400, "missing filename")
+    # sniff content type — accept common audio mimes
+    ctype = (file.content_type or "").lower()
+    ok_ctypes = ("audio/", "application/octet-stream", "video/mp4")
+    if not any(ctype.startswith(p) for p in ok_ctypes):
+        raise HTTPException(400, f"unsupported type: {ctype}")
+
+    track_id = f"custom_{uuid.uuid4().hex[:10]}"
+    out_path = MUSIC_DIR / f"{track_id}.mp3"
+
+    # Save raw to a temp file then transcode to mp3 with ffmpeg so the
+    # exported MP4 can mux it reliably (libmp3lame + aac downstream).
+    raw_tmp = MUSIC_DIR / f"{track_id}_raw"
+    try:
+        data = await file.read()
+        if not data:
+            raise HTTPException(400, "empty file")
+        if len(data) > 25 * 1024 * 1024:
+            raise HTTPException(400, "file too large (max 25MB)")
+        raw_tmp.write_bytes(data)
+        # Transcode to mp3, cap to 90s, normalize loudness lightly.
+        result = subprocess.run(
+            ["ffmpeg", "-y", "-i", str(raw_tmp),
+             "-t", "90", "-ac", "2", "-ar", "44100",
+             "-c:a", "libmp3lame", "-b:a", "128k",
+             str(out_path)],
+            check=False, capture_output=True, timeout=60,
+        )
+        if result.returncode != 0 or not out_path.exists():
+            logger.warning(f"music transcode failed: {result.stderr[:200]}")
+            raise HTTPException(400, "could not decode audio")
+    finally:
+        try:
+            raw_tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    pretty_name = (name or file.filename.rsplit(".", 1)[0])[:60] or "Custom Track"
+    doc = {
+        "id": track_id,
+        "name": pretty_name,
+        "filename": file.filename,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    await db.custom_music.insert_one(doc.copy())
+    return {**doc, "url": f"/api/music/{track_id}.mp3", "custom": True, "mood": "Your upload"}
+
+
+@api_router.delete("/music/{track_id}")
+async def delete_custom_music(track_id: str):
+    if not track_id.startswith("custom_"):
+        raise HTTPException(400, "only custom tracks can be deleted")
+    path = MUSIC_DIR / f"{track_id}.mp3"
+    try:
+        path.unlink(missing_ok=True)
+    except Exception:
+        pass
+    result = await db.custom_music.delete_one({"id": track_id})
+    if result.deleted_count == 0:
+        raise HTTPException(404, "not found")
+    return {"ok": True}
 
 
 @api_router.post("/cluster", response_model=ClusterResponse)

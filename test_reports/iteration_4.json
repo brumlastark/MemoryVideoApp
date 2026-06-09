@@ -1,0 +1,42 @@
+{
+  "summary": "Iteration 4 backend testing complete. Added 8 new tests for custom music upload/delete and re-ran the full suite. 36/37 tests pass. All 29 prior tests still pass (regression clean). One real backend bug found: POST /api/music/upload silently ignores the optional 'name' form field because the FastAPI signature is `name: Optional[str] = None` instead of `name: Optional[str] = Form(None)` — FastAPI treats it as a query parameter, so any multipart form 'name' field is dropped and the response always falls back to the filename stem. All other iteration-4 requirements verified: bundled tracks return custom=False, uploads return custom=True and a 'custom_*' id, the file is fetchable at /api/music/{id}.mp3 with content-type audio/mpeg, GET /api/music includes the new track, non-audio content-type returns 400, empty body returns 400, DELETE of a bundled id returns 400, DELETE of a non-existent custom id returns 404, DELETE is idempotent (2nd call -> 404) and removes the on-disk mp3, and the full E2E (upload -> create memory with music_track=custom_id -> POST /share -> ffprobe shows aac audio stream baked into the MP4 -> cleanup) works end-to-end.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {
+        "endpoint": "POST /api/music/upload",
+        "issue": "The optional 'name' form field is silently ignored. Signature `async def upload_music(file: UploadFile = File(...), name: Optional[str] = None)` makes `name` a query parameter, not a form field. Fix: change to `name: Optional[str] = Form(None)` and import Form from fastapi (server.py:294, import at server.py:7). Test test_upload_custom_music_roundtrip asserts the user-supplied name persists and currently fails (response returns the filename stem instead)."
+      }
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_memoire_backend.py",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "action_items": [
+    "Fix POST /api/music/upload to honour the optional 'name' form field: import `Form` from fastapi and change the signature to `name: Optional[str] = Form(None)` in /app/backend/server.py:294 (and add `Form` to the import on line 7). After the fix, re-run tests/test_memoire_backend.py::test_upload_custom_music_roundtrip — it should pass and the full suite will be 37/37."
+  ],
+  "critical_code_review_comments": [
+    "server.py:294 — Optional form fields in FastAPI multipart endpoints must use `Form(None)`, otherwise they are silently treated as query params and dropped from multipart bodies.",
+    "server.py:346–358 — delete_custom_music removes the on-disk file BEFORE checking Mongo. If a stale file existed without a DB row (shouldn't happen normally but possible if a prior insert failed), it would be silently deleted then 404 returned. Low priority — order could be swapped for safety.",
+    "server.py:300–303 — The accepted content-type allow-list includes 'application/octet-stream' and 'video/mp4'. This is reasonable for permissive clients, but means a .txt file sent with content-type=application/octet-stream would only fail at the ffmpeg transcode step (which does return 400 correctly via the 'could not decode audio' branch — verified)."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_memoire_backend.py"
+  ],
+  "success_rate": {
+    "backend": "97.3% (36/37)",
+    "frontend": "N/A (backend-only request)"
+  },
+  "seed_data_creation": "None — tests upload and delete their own custom tracks within the test, using the bundled /app/backend/_media/music/cinematic.mp3 as the upload source. All test-created memories and custom music tracks are cleaned up in finally blocks.",
+  "retest_needed": true,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Iteration 4 test file is /app/backend/tests/test_memoire_backend.py — 37 tests, last 8 cover custom music upload/delete. Helper `_upload_custom_mp3` re-uses the bundled cinematic.mp3 as the upload source (it's a valid small mp3). NOTE: multipart uploads must use a fresh `requests.post(...)` instead of the shared `session` fixture because that session sets Content-Type=application/json globally which corrupts multipart. The only failing test (test_upload_custom_music_roundtrip) documents a real bug where the 'name' form param is dropped — once main agent applies the one-line `Form(None)` fix, the suite should be 37/37.",
+  "rca_of_issue": "Bug: POST /api/music/upload ignores optional 'name' form field. RCA: In FastAPI, multipart endpoints must declare form-field params with `Form(...)`. Plain `Optional[str] = None` annotations are interpreted as query parameters, so values sent in the multipart body under key 'name' never bind to the parameter. The handler then falls through to `pretty_name = (name or file.filename.rsplit('.', 1)[0])` (server.py:335) and always uses the filename. Reproduction: `curl -F file=@cinematic.mp3 -F name=MyTrack {BASE}/api/music/upload` returns `{name: 'cinematic', ...}` instead of `{name: 'MyTrack', ...}`. Fix: `from fastapi import ..., Form` and change line 294 to `async def upload_music(file: UploadFile = File(...), name: Optional[str] = Form(None)):`."
+}

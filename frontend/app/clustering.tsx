@@ -63,6 +63,16 @@ export default function ClusteringScreen() {
     );
   };
 
+  const moveCluster = (idx: number, dir: -1 | 1) => {
+    const j = idx + dir;
+    if (j < 0 || j >= clusters.length) return;
+    setClusters((prev) => {
+      const next = [...prev];
+      [next[idx], next[j]] = [next[j], next[idx]];
+      return next;
+    });
+  };
+
   useEffect(() => {
     let cancelled = false;
     const run = async () => {
@@ -280,8 +290,10 @@ export default function ClusteringScreen() {
               key={c.id}
               cluster={c}
               index={idx}
+              total={clusters.length}
               onRename={(name) => updateClusterName(c.id, name)}
               onReorder={(newOrder) => reorderCluster(c.id, newOrder)}
+              onMove={(dir) => moveCluster(idx, dir)}
             />
           ))}
         </ScrollView>
@@ -319,13 +331,17 @@ export default function ClusteringScreen() {
 function ClusterCard({
   cluster,
   index,
+  total,
   onRename,
   onReorder,
+  onMove,
 }: {
   cluster: ClusterPreview;
   index: number;
+  total: number;
   onRename: (name: string) => void;
   onReorder: (newOrder: string[]) => void;
+  onMove: (dir: -1 | 1) => void;
 }) {
   const items = memoryDraft.get().items;
   const best = cluster.bestIds
@@ -363,7 +379,27 @@ function ClusterCard({
           style={StyleSheet.absoluteFill}
         />
         <View style={cardStyles.mapText}>
-          <Text style={cardStyles.placeEyebrow}>LOCATION {index + 1}</Text>
+          <View style={cardStyles.headerLine}>
+            <Text style={cardStyles.placeEyebrow}>LOCATION {index + 1}</Text>
+            <View style={cardStyles.moveRow}>
+              <Pressable
+                onPress={() => onMove(-1)}
+                disabled={index === 0}
+                style={[cardStyles.moveBtn, index === 0 && cardStyles.moveBtnDisabled]}
+                testID={`cluster-move-up-${cluster.id}`}
+              >
+                <Ionicons name="chevron-up" size={14} color={index === 0 ? colors.onSurfaceTertiary : colors.brand} />
+              </Pressable>
+              <Pressable
+                onPress={() => onMove(1)}
+                disabled={index === total - 1}
+                style={[cardStyles.moveBtn, index === total - 1 && cardStyles.moveBtnDisabled]}
+                testID={`cluster-move-down-${cluster.id}`}
+              >
+                <Ionicons name="chevron-down" size={14} color={index === total - 1 ? colors.onSurfaceTertiary : colors.brand} />
+              </Pressable>
+            </View>
+          </View>
           {editing ? (
             <View style={cardStyles.editRow}>
               <TextInput
@@ -517,6 +553,15 @@ const cardStyles = StyleSheet.create({
   },
   mapWrap: { height: 150, justifyContent: "flex-end" },
   mapText: { padding: spacing.lg },
+  headerLine: { flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
+  moveRow: { flexDirection: "row", gap: 6 },
+  moveBtn: {
+    width: 28, height: 28, borderRadius: 14,
+    backgroundColor: "rgba(8,8,8,0.55)",
+    borderWidth: 1, borderColor: colors.borderStrong,
+    alignItems: "center", justifyContent: "center",
+  },
+  moveBtnDisabled: { opacity: 0.4 },
   placeEyebrow: { color: colors.brand, fontSize: 10, letterSpacing: 3 },
   placeName: { color: colors.onSurface, fontSize: 22, fontFamily: fonts.display, marginTop: 4, flex: 1 },
   editRow: { flexDirection: "row", alignItems: "center", gap: spacing.sm, marginTop: 4 },
