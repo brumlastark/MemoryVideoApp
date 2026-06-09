@@ -1,0 +1,214 @@
+"""Memoire backend integration tests covering all endpoints."""
+import os
+import io
+import base64
+import time
+import uuid
+import pytest
+import requests
+from PIL import Image, ImageDraw
+
+# Use external Expo backend URL for true E2E
+BASE_URL = os.environ.get("EXPO_PUBLIC_BACKEND_URL", "https://travel-memories-ai.preview.emergentagent.com").rstrip("/")
+API = f"{BASE_URL}/api"
+
+
+def _make_jpeg_b64(seed: int = 0) -> str:
+    """Create a real JPEG with visual features (gradients + shapes), not solid color."""
+    img = Image.new("RGB", (160, 120), (10 + seed * 7 % 200, 30, 80))
+    d = ImageDraw.Draw(img)
+    # gradient-ish stripes
+    for x in range(0, 160, 8):
+        d.line([(x, 0), (x, 120)], fill=((x + seed * 3) % 255, (x * 2) % 255, (255 - x) % 255), width=2)
+    d.ellipse((30 + seed, 20, 110 + seed, 90), outline=(255, 255, 0), width=3)
+    d.rectangle((10, 10, 50, 50), fill=(200, 50, 50))
+    d.text((20, 60), f"P{seed}", fill=(255, 255, 255))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=80)
+    return base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+@pytest.fixture(scope="session")
+def session():
+    s = requests.Session()
+    s.headers.update({"Content-Type": "application/json"})
+    return s
+
+
+@pytest.fixture(scope="session")
+def state():
+    return {}
+
+
+# ---------- Health ----------
+def test_health(session):
+    r = session.get(f"{API}/")
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert j.get("app") == "memoire"
+    assert j.get("ok") is True
+
+
+def test_cors_headers(session):
+    r = session.options(f"{API}/", headers={
+        "Origin": "https://example.com",
+        "Access-Control-Request-Method": "GET",
+    })
+    # CORS preflight should reply with access-control-allow-origin
+    assert "access-control-allow-origin" in {k.lower() for k in r.headers.keys()}
+
+
+# ---------- Cluster ----------
+def test_cluster_groups_by_gps(session, state):
+    now = time.time()
+    items = [
+        # Paris area (close together <2km)
+        {"id": "p1", "lat": 48.8566, "lng": 2.3522, "timestamp": now, "type": "photo"},
+        {"id": "p2", "lat": 48.8570, "lng": 2.3530, "timestamp": now + 60, "type": "photo"},
+        {"id": "p3", "lat": 48.8580, "lng": 2.3540, "timestamp": now + 120, "type": "photo"},
+        # NYC area
+        {"id": "n1", "lat": 40.7128, "lng": -74.0060, "timestamp": now + 200, "type": "photo"},
+        {"id": "n2", "lat": 40.7138, "lng": -74.0050, "timestamp": now + 260, "type": "photo"},
+        # No GPS
+        {"id": "x1", "timestamp": now + 300, "type": "photo"},
+        {"id": "x2", "timestamp": now + 400, "type": "photo"},
+    ]
+    r = session.post(f"{API}/cluster", json={"items": items})
+    assert r.status_code == 200, r.text
+    clusters = r.json().get("clusters", [])
+    assert len(clusters) == 3, f"expected 3 clusters, got {len(clusters)}: {clusters}"
+    # Validate fields
+    for c in clusters:
+        assert "id" in c and "item_ids" in c
+        assert "start_ts" in c and "end_ts" in c
+        assert "lat" in c and "lng" in c
+    # find Paris cluster
+    paris = next(c for c in clusters if c["lat"] and abs(c["lat"] - 48.857) < 0.1)
+    assert set(paris["item_ids"]) == {"p1", "p2", "p3"}
+    nyc = next(c for c in clusters if c["lat"] and c["lat"] > 40 and c["lat"] < 41)
+    assert set(nyc["item_ids"]) == {"n1", "n2"}
+    nogeo = next(c for c in clusters if c["lat"] is None)
+    assert set(nogeo["item_ids"]) == {"x1", "x2"}
+    state["paris_ids"] = ["p1", "p2", "p3"]
+
+
+# ---------- Geocode ----------
+def test_geocode_paris(session):
+    r = session.post(f"{API}/geocode", json={"lat": 48.8566, "lng": 2.3522})
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert j.get("country") == "France"
+    assert "Paris" in (j.get("label") or "")
+    # city may be "Paris"
+    assert j.get("city") == "Paris" or "Paris" in (j.get("label") or "")
+
+
+def test_geocode_offgrid_no_crash(session):
+    r = session.post(f"{API}/geocode", json={"lat": 0, "lng": 0})
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert "label" in j and isinstance(j["label"], str) and len(j["label"]) > 0
+
+
+# ---------- Score ----------
+def test_score_with_real_jpegs(session, state):
+    items = [
+        {"id": "s1", "base64": _make_jpeg_b64(1), "width": 160, "height": 120, "type": "photo"},
+        {"id": "s2", "base64": _make_jpeg_b64(2), "width": 160, "height": 120, "type": "photo"},
+        {"id": "s3", "base64": _make_jpeg_b64(3), "width": 160, "height": 120, "type": "photo"},
+    ]
+    r = session.post(f"{API}/score", json={"items": items, "keep": 2}, timeout=90)
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert "scored" in j and "best_ids" in j
+    assert isinstance(j["best_ids"], list)
+    assert 1 <= len(j["best_ids"]) <= 2
+    valid = {"s1", "s2", "s3"}
+    assert all(b in valid for b in j["best_ids"])
+    state["score_items"] = items
+
+
+# ---------- Memories CRUD ----------
+def test_create_memory(session, state):
+    items = state.get("score_items") or [
+        {"id": "s1", "base64": _make_jpeg_b64(1)},
+        {"id": "s2", "base64": _make_jpeg_b64(2)},
+        {"id": "s3", "base64": _make_jpeg_b64(3)},
+    ]
+    thumbs = {it["id"]: it["base64"] for it in items}
+    payload = {
+        "title": "TEST_Paris Trip",
+        "clusters": [
+            {
+                "id": str(uuid.uuid4()),
+                "place_name": "Paris, France",
+                "lat": 48.8566,
+                "lng": 2.3522,
+                "photo_ids": [it["id"] for it in items],
+                "start_ts": time.time(),
+                "end_ts": time.time() + 600,
+            }
+        ],
+        "photo_thumbnails": thumbs,
+        "duration_seconds": 12.0,
+    }
+    r = session.post(f"{API}/memories", json=payload)
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert "id" in j and j["title"] == "TEST_Paris Trip"
+    assert "_id" not in j
+    state["memory_id"] = j["id"]
+
+
+def test_list_memories_excludes_id_and_thumbs(session, state):
+    r = session.get(f"{API}/memories")
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert "memories" in j and isinstance(j["memories"], list)
+    found = [m for m in j["memories"] if m.get("id") == state["memory_id"]]
+    assert found, "created memory not in list"
+    m = found[0]
+    assert "_id" not in m, "MongoDB _id leaked"
+    assert "photo_thumbnails" not in m, "thumbnails should be excluded in list view"
+
+
+def test_get_memory_full(session, state):
+    r = session.get(f"{API}/memories/{state['memory_id']}")
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert "_id" not in j
+    assert "photo_thumbnails" in j and isinstance(j["photo_thumbnails"], dict)
+    assert len(j["photo_thumbnails"]) >= 1
+    assert "clusters" in j and len(j["clusters"]) >= 1
+
+
+# ---------- Export ----------
+def test_export_mp4_and_fetch(session, state):
+    r = session.post(
+        f"{API}/memories/{state['memory_id']}/export",
+        json={"seconds_per_photo": 1.5, "fps": 12},
+        timeout=120,
+    )
+    assert r.status_code == 200, r.text
+    j = r.json()
+    assert "url" in j and "filename" in j
+    assert j["filename"].endswith(".mp4")
+    # Fetch via /api/files/{filename}
+    r2 = session.get(f"{API}/files/{j['filename']}", timeout=60)
+    assert r2.status_code == 200, r2.text
+    assert len(r2.content) > 1000, "mp4 file appears too small"
+    state["mp4_filename"] = j["filename"]
+
+
+# ---------- Delete ----------
+def test_delete_memory(session, state):
+    r = session.delete(f"{API}/memories/{state['memory_id']}")
+    assert r.status_code == 200, r.text
+    assert r.json().get("ok") is True
+    r2 = session.get(f"{API}/memories/{state['memory_id']}")
+    assert r2.status_code == 404
+
+
+def test_delete_nonexistent_returns_404(session):
+    r = session.delete(f"{API}/memories/does-not-exist-{uuid.uuid4()}")
+    assert r.status_code == 404

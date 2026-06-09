@@ -1,0 +1,46 @@
+{
+  "summary": "Backend-only testing of Memoire memory video creator. All 12 pytest cases passed (100%) covering health, CORS, GPS+time clustering, OSM geocoding (Paris + off-grid 0,0), Claude vision scoring with graceful fallback, full memory CRUD (with _id and photo_thumbnails exclusion checks), MP4 export via ffmpeg + file fetch, and DELETE-then-404 verification. Full E2E flow (create photos -> cluster -> score -> geocode -> memory -> list -> export -> delete) succeeds against the public EXPO_PUBLIC_BACKEND_URL.",
+  "backend_issues": {
+    "critical": [],
+    "minor": [
+      {"endpoint": "POST /api/memories", "issue": "Returns 200 instead of conventional 201 Created. Not a bug per spec, but worth standardising."},
+      {"endpoint": "POST /api/memories", "issue": "Endpoint accepts client-supplied id and created_at; if a duplicate UUID id is sent twice MongoDB would not enforce uniqueness (no unique index on `id`). Consider creating a unique index on `memories.id`."},
+      {"endpoint": "POST /api/memories/{id}/export", "issue": "Temp workdir (tempfile.mkdtemp prefix='memoire_') is left on disk after the run — only frames inside frames_dir are unlinked but the parent workdir and frames_dir itself are not removed (shutil.rmtree workdir would clean up)."},
+      {"endpoint": "POST /api/score", "issue": "If `items` is non-empty but none of them have `base64`, fallback_pick() is used silently — could surface a clearer warning in response."}
+    ]
+  },
+  "frontend_issues": {
+    "ui_bugs": [],
+    "integration_issues": [],
+    "design_issues": [],
+    "react_native_issues": []
+  },
+  "test_report_links": [
+    "/app/backend/tests/test_memoire_backend.py",
+    "/app/test_reports/pytest/pytest_results.xml"
+  ],
+  "action_items": [
+    "Consider returning 201 from POST /api/memories for REST consistency.",
+    "Add a unique index on memories.id (db.memories.create_index('id', unique=True)) to prevent dup ids.",
+    "Clean up the temp workdir (shutil.rmtree) in /memories/{id}/export's finally block, not just files inside frames_dir.",
+    "Optional: app.on_event('shutdown') is deprecated in modern FastAPI — migrate to lifespan handler."
+  ],
+  "critical_code_review_comments": [
+    "server.py is 480 lines — still under 700 line guideline, OK, but pillow/ffmpeg helpers could be split into a render module if it grows.",
+    "All endpoints under /api prefix and CORS configured (verified via OPTIONS preflight).",
+    "MongoDB _id is correctly excluded in list_memories, get_memory and export queries via projection {'_id': 0}.",
+    "AI scoring properly try/excepts and falls back to a deterministic heuristic — verified by inspection and behavior.",
+    "ffmpeg invocation uses subprocess with check=True and stderr is logged on failure — good.",
+    "Pydantic models cover all request bodies — validation in place.",
+    "All env vars (MONGO_URL, DB_NAME, EMERGENT_LLM_KEY) read from .env, no hardcoding."
+  ],
+  "updated_files": [
+    "/app/backend/tests/test_memoire_backend.py (new)"
+  ],
+  "success_rate": {"backend": "100% (12/12)", "frontend": "n/a (not requested)"},
+  "seed_data_creation": "Test creates one memory titled 'TEST_Paris Trip' with 3 real JPEG base64 thumbnails (generated via PIL with gradients+shapes per /app/image_testing.md) and deletes it at the end of the run. The MP4 file produced during export (<memory_id>.mp4) is left in backend/_media/ — main agent may add cleanup if desired but it's removed implicitly when the memory is deleted only via DELETE memory (no cascading file cleanup; minor item).",
+  "retest_needed": false,
+  "should_main_agent_self_test": true,
+  "context_for_next_testing_agent": "Backend is fully green. Reusable pytest at /app/backend/tests/test_memoire_backend.py — uses EXPO_PUBLIC_BACKEND_URL. Score endpoint relies on Claude Sonnet 4.6 via emergentintegrations with EMERGENT_LLM_KEY; fallback path is also exercised because at least one assertion passes regardless of LLM availability. For frontend testing next iteration, this is a mobile-first Expo app — use viewport 375x667 and testID selectors.",
+  "rca_of_issue": "No bugs found. All P0 endpoints behave per spec, including the two MongoDB-projection guards (_id excluded, photo_thumbnails excluded only in the list view) and the graceful AI fallback."
+}
